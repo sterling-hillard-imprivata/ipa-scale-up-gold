@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MIGRATIONS = os.path.normpath(os.path.join(
@@ -123,7 +124,11 @@ CHECKS = [
 
 def _ch(binary, path, args, stdin=None, check=True):
     cmd = [binary, "local", "--path", path] + CH_SETTINGS + args
-    r = subprocess.run(cmd, input=stdin, capture_output=True, text=True)
+    # stdin may be a string or an open file (streamed, for multi-GB INSERT files)
+    if stdin is not None and not isinstance(stdin, str):
+        r = subprocess.run(cmd, stdin=stdin, capture_output=True, text=True)
+    else:
+        r = subprocess.run(cmd, input=stdin, capture_output=True, text=True)
     if check and r.returncode != 0:
         raise RuntimeError(f"clickhouse local failed ({' '.join(args[:2])}):\n{r.stderr.strip()[-2000:]}")
     return r.stdout
@@ -183,11 +188,15 @@ def main():
         print("Loading Bronze tables...")
         for name in sorted(os.listdir(sql_dir)):
             if name.endswith(".sql"):
-                _ch(args.clickhouse, db, ["--multiquery"], stdin=open(os.path.join(sql_dir, name)).read())
+                t0 = time.monotonic()
+                with open(os.path.join(sql_dir, name)) as f:
+                    _ch(args.clickhouse, db, ["--multiquery"], stdin=f)
+                print(f"  {name:<36} {os.path.getsize(os.path.join(sql_dir, name)) / 1_048_576:>8.0f} MB  {time.monotonic() - t0:>6.1f}s", flush=True)
 
         print()
         width = max(len(c[0]) for c in CHECKS)
         for name, sql, minimum in CHECKS:
+            t0 = time.monotonic()
             try:
                 out = _ch(args.clickhouse, db, ["--query", sql]).strip()
                 value = int(float(out or 0))
@@ -198,7 +207,7 @@ def main():
             # minimum 0 means "must be exactly 0"
             ok = value == 0 if minimum == 0 else value >= minimum
             failed |= not ok
-            print(f"  {'ok   ' if ok else 'FAIL '}  {name:<{width}}  {value:>10,}")
+            print(f"  {'ok   ' if ok else 'FAIL '}  {name:<{width}}  {value:>12,}  {time.monotonic() - t0:>7.1f}s")
         print()
         print("FAILED" if failed else "All checks passed")
     finally:
