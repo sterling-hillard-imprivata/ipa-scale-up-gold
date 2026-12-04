@@ -20,7 +20,7 @@ from generate_data import (
     TABLES, FIXED_ROWS,
     _LOCATIONS, _LOCATIONS_PER_TENANT, _TENANTS, _SETTINGS_NAME,
     _PATIENTS, _tenant_of, _patient_of, _workflow_of, _user_of, _authenticator_of,
-    _base_ts, _after_or_before, set_entity_pool, _reset_location_seq,
+    _base_ts, _after_or_before, set_entity_pool, _reset_location_seq, set_tenant_prefix,
     _split_sql_values,
     _sql_val_to_csv,
     _validate_generators,
@@ -812,6 +812,61 @@ class TestLocations(unittest.TestCase):
     def test_registered_with_fixed_row_count(self):
         self.assertIn("locations", TABLES)
         self.assertIn("locations", FIXED_ROWS)
+
+
+class TestTenantPrefix(unittest.TestCase):
+    def tearDown(self):
+        set_tenant_prefix("tenant_")
+        set_entity_pool(100_000)
+
+    def test_prefix_renames_every_tenant_in_every_table(self):
+        random.seed(11)
+        set_tenant_prefix("lt1m_")
+        set_entity_pool(500)
+        self.assertEqual(_TENANTS[0], "lt1m_0001")
+        self.assertEqual(_TENANTS[-1], "lt1m_0050")
+        for name, gen_fn in TABLES.items():
+            _reset_location_seq()
+            for _t, f in _rows(gen_fn, 200):
+                tenant = _unq(f.get("metadata_tenantId", f.get("tenant_id")))
+                self.assertTrue(tenant.startswith("lt1m_"), f"{name}: {tenant}")
+
+    def test_default_prefix_is_unchanged(self):
+        set_tenant_prefix("tenant_")
+        self.assertEqual(_TENANTS[0], "tenant_0001")
+
+    def test_entities_and_locations_follow_the_new_names(self):
+        """Joins key on tenant, so the location slice and the entity tenant must move together."""
+        random.seed(12)
+        set_tenant_prefix("zz_")
+        set_entity_pool(300)
+        owner = {_unq(f["id"]): _unq(f["tenant_id"]) for _t, f in _rows(_gen_location_row, FIXED_ROWS["locations"])}
+        for t, f in _rows(_gen_patient_audit_row, 600):
+            if t == "PatientCreation":
+                self.assertEqual(owner[_unq(f["patientCreated_locationId"])], _unq(f["metadata_tenantId"]))
+
+    def test_rejects_unsafe_prefix(self):
+        for bad in ("", "a'b", "x" * 21, "ten ant", "a;b"):
+            with self.assertRaises(ValueError):
+                set_tenant_prefix(bad)
+
+
+class TestCloudCheckScoping(unittest.TestCase):
+    def test_every_view_reference_is_filtered_by_tenant_prefix(self):
+        import cloud_check
+        cloud_check.PREFIX, cloud_check._PREFIX_GIVEN = "lt1m_", True
+        try:
+            for _name, sql, _min in cloud_check.CHECKS:
+                out = cloud_check.scoped(sql)
+                self.assertEqual(out.count("patient_secure."), sql.count("patient_secure."))
+                self.assertEqual(out.count("startsWith(tenant_id, 'lt1m_')"), sql.count("patient_secure."), sql)
+        finally:
+            cloud_check.PREFIX, cloud_check._PREFIX_GIVEN = "tenant_00", False
+
+    def test_no_prefix_leaves_queries_untouched(self):
+        import cloud_check
+        for _name, sql, _min in cloud_check.CHECKS:
+            self.assertEqual(cloud_check.scoped(sql), sql)
 
 
 if __name__ == "__main__":

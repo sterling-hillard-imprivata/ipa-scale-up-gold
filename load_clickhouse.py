@@ -189,6 +189,16 @@ def load_file(filepath: str, table_name: str, batch_inserts: int,
     return total_inserts, time.monotonic() - t0
 
 
+def _default_password() -> str:
+    """Password from CH_PASSWORD_FILE (first line) or CH_PASSWORD, so it never has to be typed
+    on the command line or pasted into a chat."""
+    path = os.environ.get("CH_PASSWORD_FILE")
+    if path:
+        with open(path, encoding="utf-8") as f:
+            return f.readline().rstrip("\r\n")
+    return os.environ.get("CH_PASSWORD", "")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Batch-load IPA SQL files into ClickHouse")
@@ -198,8 +208,10 @@ def main():
                         help="ClickHouse HTTP port (default: 8443 for HTTPS)")
     parser.add_argument("--user",          default="default",
                         help="ClickHouse user (default: default)")
-    parser.add_argument("--password",      default="",
-                        help="ClickHouse password")
+    parser.add_argument("--password",      default=_default_password(),
+                        help="ClickHouse password. Prefer CH_PASSWORD_FILE (path to a file holding "
+                             "it) or CH_PASSWORD: a value given here shows in the process list "
+                             "and shell history")
     parser.add_argument("--database",      default="default",
                         help="ClickHouse database (default: default)")
     parser.add_argument("--secure",        action="store_true", default=True,

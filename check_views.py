@@ -74,8 +74,10 @@ CHECKS = [
     ("inactive_patients returns rows (00044)",
      "SELECT count() FROM patient_secure.inactive_patients", 1),
     ("inactive_patients: some patients are still active (not every patient listed)",
-     "SELECT (SELECT uniqExact(tenant_id, patient_id) FROM patient_secure.activity_extract WHERE patient_id != '') "
-     "- (SELECT count() FROM patient_secure.inactive_patients)", 1),
+     # a join of two one-row subqueries: a scalar subquery over the UNION ALL activity_extract printed
+     # its result once per stream (5 to 14 times) on clickhouse local 26.11
+     "SELECT a.n - b.n FROM (SELECT uniqExact(tenant_id, patient_id) AS n FROM patient_secure.activity_extract "
+     "WHERE patient_id != '') AS a CROSS JOIN (SELECT count() AS n FROM patient_secure.inactive_patients) AS b", 1),
     ("inactive_patients: a tenant with a non-default retention has inactive patients",
      "SELECT uniqExact(ip.tenant_id) FROM patient_secure.inactive_patients ip INNER JOIN "
      "(SELECT tenant_id FROM patient_secure.configuration_settings_silver WHERE data_retention_period_months IS NOT NULL "
@@ -144,6 +146,7 @@ def main():
     ap = argparse.ArgumentParser(description="Check generated data against the patient_secure views")
     ap.add_argument("--rows", type=int, default=20_000, help="rows per Bronze table (default 20000)")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--tenant-prefix", default="tenant_", help="passed to generate_data.py")
     ap.add_argument("--migrations", default=DEFAULT_MIGRATIONS)
     ap.add_argument("--clickhouse", default=os.path.join(HERE, "clickhouse"))
     ap.add_argument("--keep", action="store_true", help="keep the working directory and print its path")
@@ -180,7 +183,8 @@ def main():
         print(f"Generating {args.rows:,} rows per table (seed {args.seed})...")
         gen = subprocess.run(
             [sys.executable, os.path.join(HERE, "generate_data.py"), "--rows", str(args.rows),
-             "--seed", str(args.seed), "--output-dir", sql_dir],
+             "--seed", str(args.seed), "--tenant-prefix", args.tenant_prefix,
+             "--output-dir", sql_dir],
             capture_output=True, text=True)
         if gen.returncode != 0:
             sys.exit(f"ERROR: generate_data.py failed:\n{gen.stdout[-1000:]}\n{gen.stderr[-1000:]}")

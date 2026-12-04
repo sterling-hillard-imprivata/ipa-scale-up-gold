@@ -31,6 +31,7 @@ import gzip
 import itertools
 import os
 import random
+import re
 import sys
 import time
 import uuid
@@ -52,6 +53,17 @@ _TENANTS   = [f"tenant_{i:04d}" for i in range(1, 51)]
 _LOCATIONS_PER_TENANT = 40
 _LOCATIONS = [str(uuid.UUID(int=(0x10C << 96) | (i * 0x9E3779B97F4A7C15 % (1 << 96)))) for i in range(len(_TENANTS) * _LOCATIONS_PER_TENANT)]
 _TENANT_IDX = {t: i for i, t in enumerate(_TENANTS)}
+
+
+def set_tenant_prefix(prefix: str) -> None:
+    """Rename the 50 tenants to <prefix>0001 .. <prefix>0050, in place (every helper reads the
+    same lists). Lets a load sit beside earlier generated data and be scoped, or removed, by
+    its own prefix."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,20}", prefix):
+        raise ValueError(f"tenant prefix must be 1-20 of [A-Za-z0-9_-], got {prefix!r}")
+    _TENANTS[:] = [f"{prefix}{i:04d}" for i in range(1, 51)]
+    _TENANT_IDX.clear()
+    _TENANT_IDX.update({t: i for i, t in enumerate(_TENANTS)})
 _USERS     = [f"user_{i:06d}" for i in range(1, 50001)]
 _PATIENTS  = [str(uuid.UUID(int=random.getrandbits(128))) for _ in range(200_000)]
 
@@ -1284,6 +1296,9 @@ def main():
                         help="Output directory (default: ./sql-output)")
     parser.add_argument("--tables",     nargs="*", default=None,
                         help="Specific tables to generate (default: all 8, locations included)")
+    parser.add_argument("--tenant-prefix", default="tenant_",
+                        help="Tenant id prefix: tenants are <prefix>0001..<prefix>0050 (default: tenant_). "
+                             "Use a distinct one to load beside earlier generated data.")
     parser.add_argument("--entity-pool", type=int, default=None,
                         help="Size of the shared entity space (tenant/patient/workflow/authenticator "
                              "keys reused across events). Default: rows/10, 100..200000. Smaller "
@@ -1298,6 +1313,10 @@ def main():
 
     if args.seed is not None:
         random.seed(args.seed)
+    try:
+        set_tenant_prefix(args.tenant_prefix)
+    except ValueError as e:
+        parser.error(str(e))
 
     if args.rows < 1:
         parser.error("--rows must be >= 1")
