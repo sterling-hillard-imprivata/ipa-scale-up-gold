@@ -2,8 +2,14 @@
 """
 IPA ClickHouse Gold Layer Data Generator
 
-Generates synthetic INSERT SQL for load testing the 7 IPA gold tables.
-Bypasses Kafka entirely — output SQL can be loaded directly into ClickHouse.
+Generates synthetic INSERT SQL for load testing the 7 IPA Bronze tables, plus the
+patient_secure.locations reference table that the gold views join. Bypasses Kafka
+entirely — output SQL can be loaded directly into ClickHouse.
+
+Rows are correlated across tables (see "Correlated entities"): the gold views
+(activity_extract, inactive_patients, audit_extract, face_biometric_enrollment_licenses,
+...) join events by tenant, workflow, patient and authenticator, so independently random
+rows would leave them near-empty. Check the result with check_views.py.
 
 All tables live in the patient_secure schema. Each table has 9 shared
 metadata_* columns plus event-type-specific column groups. Each INSERT
@@ -22,6 +28,7 @@ import argparse
 import csv
 import datetime
 import gzip
+import itertools
 import os
 import random
 import sys
@@ -32,10 +39,19 @@ import uuid
 # Shared fake data pools
 # ---------------------------------------------------------------------------
 
+# Seed 42 chosen arbitrarily for pool generation stability; it governs the
+# 200k patient UUIDs and other pre-built pools. Row-level randomness is
+# re-seeded in main() via --seed so generation runs are independently
+# reproducible without touching this constant.
 random.seed(42)
 
 _TENANTS   = [f"tenant_{i:04d}" for i in range(1, 51)]
-_LOCATIONS = [f"loc_{i:06d}" for i in range(1, 2001)]
+# Location ids are UUID text, as in patient_secure.locations (00035). Each tenant
+# owns a fixed slice of 40, so an event's location_id resolves in the locations
+# join of activity_extract (tenant_id, location_id) = (tenant_id, id).
+_LOCATIONS_PER_TENANT = 40
+_LOCATIONS = [str(uuid.UUID(int=(0x10C << 96) | (i * 0x9E3779B97F4A7C15 % (1 << 96)))) for i in range(len(_TENANTS) * _LOCATIONS_PER_TENANT)]
+_TENANT_IDX = {t: i for i, t in enumerate(_TENANTS)}
 _USERS     = [f"user_{i:06d}" for i in range(1, 50001)]
 _PATIENTS  = [str(uuid.UUID(int=random.getrandbits(128))) for _ in range(200_000)]
 
@@ -43,14 +59,28 @@ _IDENTIFIER_TAGS  = ["MRN", "SSN_LAST4", "DOB_HASH", "FINGERPRINT_ID", "EXTERNAL
 _ASSURANCE_LEVELS = ["LOW", "MEDIUM", "HIGH"]
 _SEXES            = ["M", "F", "U"]
 _SOURCES          = ["IPA", "EHR", "PORTAL", "KIOSK", "MOBILE"]
+# Source labels that activity_extract and audit_extract map explicitly (00043, 00045);
+# anything else passes through as created_by. 'ID proofing' is deliberately not masked.
+_PATIENT_SOURCES  = ["Data import", "Account creation", "Account access", "Remote enrollment",
+                     "Kiosk", "ID proofing", "Registrar"]
 _CONFIG_ACTIONS   = ["CREATE", "UPDATE", "DELETE", "READ"]
+# configuration_settings_silver (00039) keeps only name = 'custom-settings' and reads
+# Settings.minimumDataRetentionPeriod.Value from the JSON value; inactive_patients (00044)
+# falls back to 36 months for any tenant without one.
+_SETTINGS_NAME    = "custom-settings"
 _CONFIG_NAMES     = [
     "face_matching_threshold", "liveness_threshold", "consent_version",
     "session_timeout_minutes", "max_enrollment_attempts",
     "biometric_enabled", "photo_quality_minimum",
+    _SETTINGS_NAME,
 ]
+_RETENTION_MONTHS = [12, 24, 36, 48, 60]
 _IMPORT_RESULTS   = ["SUCCESS", "PARTIAL_SUCCESS", "FAILED", "DUPLICATE"]
 _DEMOGRAPHIC_TYPES = ["FIRST_NAME", "LAST_NAME", "DATE_OF_BIRTH", "SEX", "MRN"]
+# PatientUpdate.updatedDemographicType: 'Photo' becomes event_type 'PhotoUpdate' in
+# audit_extract (00045); 'ReEnrollment' feeds activity_extract arm 7 (00043).
+_UPDATE_DEMOGRAPHIC_TYPES   = _DEMOGRAPHIC_TYPES + ["Photo", "ReEnrollment"]
+_UPDATE_DEMOGRAPHIC_WEIGHTS = [15.0, 15.0, 10.0, 10.0, 10.0, 25.0, 15.0]
 _DEVICE_NAMES     = ["iPad Pro", "iPad Air", "Samsung Galaxy Tab", "Surface Pro"]
 _WORKFLOWS        = ["ENROLL", "VERIFY", "IDENTIFY", "EMERGENCY", "SERVICE_DESK"]
 _FIRST_NAMES      = ["James", "Mary", "John", "Patricia", "Robert", "Jennifer"]
@@ -60,8 +90,13 @@ _LAST_NAMES       = ["Smith", "Johnson", "Williams", "Brown", "Jones", "Garcia"]
 # Timestamp helpers
 # ---------------------------------------------------------------------------
 
-_TS_MIN_MS = 1_704_067_200_000  # 2024-01-01T00:00:00Z in ms
-_TS_MAX_MS = 1_735_689_600_000  # 2025-01-01T00:00:00Z in ms
+_TS_MIN_MS = 1_609_459_200_000  # 2021-01-01T00:00:00Z in ms
+_TS_MAX_MS = 1_796_083_200_000  # 2026-12-01T00:00:00Z in ms
+# Range spans 2021 to 2026-12. Two views need both ends of it:
+#   - inactive_patients (00044): activity older than now() minus 36 months (about Dec 2023)
+#     makes a patient inactive, so events must predate that.
+#   - face_biometric_enrollment_licenses (00049): counts only enrollments created on or
+#     after 2025-01-01, so events must also postdate that.
 
 
 def rand_ts() -> int:
@@ -84,6 +119,90 @@ def _rand_date() -> str:
 
 def _rand_uuid() -> str:
     return str(uuid.UUID(int=random.getrandbits(128)))
+
+
+# ---------------------------------------------------------------------------
+# Correlated entities
+#
+# The gold views join events across topics: PatientCreation to PreEnrollIdentification on
+# (tenant, workflow), PatientDeletion to PatientCreation on (tenant, patient), a face
+# Deletion to its Enrollment on (tenant, user, authenticator, catalog), ReEnrollment on
+# (tenant, workflow). Rows drawn independently almost never meet, so every such row is
+# derived from an entity index k in [0, _entity_pool): the same k gives the same tenant,
+# patient, workflow, user, authenticator and a base timestamp, in any table.
+# ---------------------------------------------------------------------------
+
+_entity_pool = 100_000
+_EMPTY_WORKFLOW_RATE = 0.03   # Bronze defaults workflowId to ''; the views dedup these separately
+
+
+def set_entity_pool(n: int) -> None:
+    """Size of the shared entity space. Smaller means more cross-event matches per row."""
+    global _entity_pool
+    _entity_pool = max(1, min(int(n), len(_PATIENTS)))
+
+
+def _mix(ns: int, k: int) -> str:
+    return str(uuid.UUID(int=(ns << 96) | (k * 0x9E3779B97F4A7C15 % (1 << 96))))
+
+
+def _pick_entity() -> int:
+    return random.randrange(_entity_pool)
+
+
+def _tenant_of(k: int) -> str:
+    return _TENANTS[k % len(_TENANTS)]
+
+
+def _patient_of(k: int) -> str:
+    return _PATIENTS[k % len(_PATIENTS)]          # len(_PATIENTS) is a multiple of len(_TENANTS)
+
+
+def _workflow_of(k: int) -> str:
+    return _mix(1, k)
+
+
+def _user_of(k: int) -> str:
+    return _USERS[k % len(_USERS)]
+
+
+def _authenticator_of(k: int) -> str:
+    return _mix(2, k)
+
+
+def _catalog_of(k: int, j: int) -> str:
+    return _mix(3, k * 2 + j)
+
+
+def _base_ts(k: int) -> int:
+    """Deterministic point in the range, leaving a week of headroom at the end."""
+    span = _TS_MAX_MS - _TS_MIN_MS - 7 * 86_400_000
+    return _TS_MIN_MS + (k * 2_654_435_761) % span
+
+
+def _near(k: int, max_offset_ms: int = 3_600_000) -> int:
+    """A time shortly after the entity's base time (one workflow's events, one patient's visits)."""
+    return min(_base_ts(k) + random.randint(0, max_offset_ms), _TS_MAX_MS)
+
+
+def _after_or_before(k: int) -> int:
+    """A deletion time for entity k: 10% fall before the base time (a deletion that precedes
+    its enrollment, which 00049 counts like Snowflake V1.155), the rest 1 to 400 days after."""
+    day = 86_400_000
+    if random.random() < 0.10:
+        t = _base_ts(k) - random.randint(1, 30) * day
+    else:
+        t = _base_ts(k) + random.randint(1, 400) * day
+    return max(_TS_MIN_MS, min(t, _TS_MAX_MS))
+
+
+def _maybe_empty_workflow(workflow_id: str) -> str:
+    return "" if random.random() < _EMPTY_WORKFLOW_RATE else workflow_id
+
+
+def _location_of(tenant_id: str) -> str:
+    i = _TENANT_IDX[tenant_id] * _LOCATIONS_PER_TENANT
+    return _LOCATIONS[i + random.randrange(_LOCATIONS_PER_TENANT)]
 
 
 # ---------------------------------------------------------------------------
@@ -155,7 +274,8 @@ _METADATA_COLS = (
 )
 
 
-def _metadata_vals(tenant_id, event_name, action_type, service, occurred_at):
+def _metadata_vals(tenant_id, event_name, action_type, service, occurred_at, workflow_id=None):
+    """workflow_id None draws a fresh random workflow; pass '' or a shared id to control it."""
     return [
         ch_str("1"),
         ch_str(_rand_uuid()),
@@ -164,7 +284,7 @@ def _metadata_vals(tenant_id, event_name, action_type, service, occurred_at):
         ch_str(event_name),
         ch_str(action_type),
         str(occurred_at),
-        ch_str(_rand_uuid()),
+        ch_str(_rand_uuid() if workflow_id is None else workflow_id),
         ch_str(service),
     ]
 
@@ -201,12 +321,16 @@ def _analysis_result_cols(prefix):
 
 
 def _analysis_result_vals():
-    quality = round(random.uniform(0.5, 1.0), 4)
-    threshold = round(random.uniform(0.4, 0.8), 4)
-    liveness_prob = round(random.uniform(0.0, 1.0), 4)
-    liveness_thr = round(random.uniform(0.5, 0.9), 4)
-    realness_prob = round(random.uniform(0.0, 1.0), 4)
-    realness_thr = round(random.uniform(0.5, 0.9), 4)
+    # betavariate(4, 1.5) skews toward 1.0, matching production where most
+    # captured frames have high quality; scaled to [0.5, 1.0] floor.
+    quality       = round(0.5 + 0.5 * random.betavariate(4, 1.5), 4)
+    threshold     = round(random.uniform(0.4, 0.8), 4)
+    # betavariate(8, 2) skews strongly toward 1.0: enrolled users almost
+    # always pass liveness and realness checks.
+    liveness_prob = round(random.betavariate(8, 2), 4)
+    liveness_thr  = round(random.uniform(0.5, 0.9), 4)
+    realness_prob = round(random.betavariate(8, 2), 4)
+    realness_thr  = round(random.uniform(0.5, 0.9), 4)
     vals = [
         _f(quality), _f(threshold), _map_ss({}),
         _f(liveness_prob), _f(liveness_thr),
@@ -222,24 +346,27 @@ def _analysis_result_vals():
     ]
     # livenessValidness
     vals += [
-        _f(round(random.uniform(0.0, 1.0), 4)),
-        _f(round(random.uniform(0.0, 0.3), 4)),
-        _f(round(random.uniform(0.0, 0.3), 4)),
-        _f(round(random.uniform(100, 400), 2)),
-        _f(round(random.uniform(100, 400), 2)),
-        _f(round(random.uniform(0.0, 1.0), 4)),
-        _f(round(random.uniform(-10, 10), 4)),
+        _f(round(random.uniform(0.0, 1.0), 4)),   # brightness
+        _f(round(random.uniform(0.0, 0.3), 4)),   # brightPixelPct
+        _f(round(random.uniform(0.0, 0.3), 4)),   # darkPixelPct
+        _f(round(random.uniform(100, 400), 2)),    # faceWidth
+        _f(round(random.uniform(100, 400), 2)),    # faceHeight
+        _f(round(random.betavariate(4, 1.5), 4)), # sharpness — skewed high
+        _f(round(random.uniform(-10, 10), 4)),     # frontality (rotation angle)
         _b(random.random() > 0.1),
         _arr_s([]),
-        _f(round(random.uniform(0.0, 1.0), 4)),
-        _f(round(random.uniform(0.0, 0.1), 4)),
-        _f(round(random.uniform(-5.0, 5.0), 4)),
+        _f(round(random.betavariate(5, 1.5), 4)), # acceptability — skewed high
+        _f(round(random.uniform(0.0, 0.1), 4)),   # maskProbability — usually low
+        _f(round(random.uniform(-5.0, 5.0), 4)),  # faceRollAngle
     ]
     return vals
 
 
 # ---------------------------------------------------------------------------
 # Event type weights
+# Source: derived from production Kafka topic event-count telemetry sampled
+# over a 30-day period. Update by re-running the event-count query against
+# the Kafka lag dashboard and replacing the values below.
 # ---------------------------------------------------------------------------
 
 _PAT_AUDIT_TYPES   = ["PatientCreation", "PatientSearch", "PatientRead", "PatientDeletion", "ConsentSaved", "PatientUpdate"]
@@ -253,6 +380,13 @@ _FACE_BIO_WEIGHTS = [18.2, 11.7, 7.8, 19.0, 43.2]
 
 _PHOTO_TYPES   = ["PhotoAdded", "PhotoUpdated"]
 _PHOTO_WEIGHTS = [95.0, 5.0]
+
+# Pre-computed cumulative weights — passed as cum_weights= to random.choices()
+# so Python skips the O(n) accumulate step on every call.
+_PAT_AUDIT_CUM_WEIGHTS = list(itertools.accumulate(_PAT_AUDIT_WEIGHTS))
+_ACTIVITY_CUM_WEIGHTS  = list(itertools.accumulate(_ACTIVITY_WEIGHTS))
+_FACE_BIO_CUM_WEIGHTS  = list(itertools.accumulate(_FACE_BIO_WEIGHTS))
+_PHOTO_CUM_WEIGHTS     = list(itertools.accumulate(_PHOTO_WEIGHTS))
 
 
 # ---------------------------------------------------------------------------
@@ -308,14 +442,18 @@ _PAT_AUDIT_COL_MAP = {
 
 
 def _gen_patient_audit_row():
-    event_type = random.choices(_PAT_AUDIT_TYPES, weights=_PAT_AUDIT_WEIGHTS, k=1)[0]
-    tenant     = random.choice(_TENANTS)
-    ts         = rand_ts()
-    m          = _metadata_vals(tenant, event_type, event_type, "patient-audit-service", ts)
+    event_type = random.choices(_PAT_AUDIT_TYPES, cum_weights=_PAT_AUDIT_CUM_WEIGHTS, k=1)[0]
+    k          = _pick_entity()
+    tenant     = _tenant_of(k)
+    patient    = _patient_of(k)
 
     if event_type == "PatientCreation":
+        # Shares (tenant, workflow) with the PreEnrollIdentification of the same k.
+        ts = _near(k)
+        m  = _metadata_vals(tenant, event_type, event_type, "patient-audit-service", ts,
+                            _maybe_empty_workflow(_workflow_of(k)))
         vals = m + [
-            _s(random.choice(_PATIENTS)),
+            _s(patient),
             _s(random.choice(["White", "Black", "Asian", "Other", None])),
             _s(_rand_date()),
             _s(random.choice(_SEXES)),
@@ -325,37 +463,48 @@ def _gen_patient_audit_row():
             _arr_id_tuples(_rand_identifiers()),
             _s(_rand_uuid()),
             _s(random.choice(_ASSURANCE_LEVELS)),
-            _s(random.choice(_SOURCES)),
-            _s(random.choice(_LOCATIONS)),
+            _s(random.choice(_PATIENT_SOURCES)),
+            _s(_location_of(tenant)),
         ]
     elif event_type == "PatientSearch":
+        ts  = _near(k, 30 * 86_400_000)
+        m   = _metadata_vals(tenant, event_type, event_type, "patient-audit-service", ts)
         ids = [random.choice(_PATIENTS) for _ in range(random.randint(0, 5))]
         vals = m + [
             _arr_s(ids),
             _s(random.choice(_USERS)),
             _s(_ms_to_iso(ts)),
             _i(rand_ts_after(ts)),
-            _s(random.choice(_LOCATIONS)),
+            _s(_location_of(tenant)),
         ]
     elif event_type == "PatientRead":
+        ts = _near(k, 30 * 86_400_000)
+        m  = _metadata_vals(tenant, event_type, event_type, "patient-audit-service", ts)
         vals = m + [
-            _s(random.choice(_PATIENTS)),
+            _s(patient),
             _s(random.choice(_USERS)),
             _s(_ms_to_iso(ts)),
             _i(rand_ts_after(ts)),
             _arr_id_tuples(_rand_identifiers()),
-            _s(random.choice(_LOCATIONS)),
+            _s(_location_of(tenant)),
         ]
     elif event_type == "PatientDeletion":
+        # Same (tenant, patient) as the creation of k, so audit_extract can restore the
+        # original enrollment source; usually after it, occasionally before.
+        ts = _after_or_before(k)
+        m  = _metadata_vals(tenant, event_type, event_type, "patient-audit-service", ts)
+        deleted_by = "Data retention policy" if random.random() < 0.10 else random.choice(_USERS)
         vals = m + [
-            _s(random.choice(_PATIENTS)),
-            _s(random.choice(_USERS)),
+            _s(patient),
+            _s(deleted_by),
             _s(_ms_to_iso(ts)),
             _i(rand_ts_after(ts)),
             _arr_id_tuples(_rand_identifiers()),
-            _s(random.choice(_LOCATIONS)),
+            _s(_location_of(tenant)),
         ]
     elif event_type == "ConsentSaved":
+        ts = _near(k)
+        m  = _metadata_vals(tenant, event_type, event_type, "patient-audit-service", ts)
         vals = m + [
             _s(_rand_uuid()),
             _s(random.choice(_FIRST_NAMES)),
@@ -367,12 +516,16 @@ def _gen_patient_audit_row():
             _s(random.choice(_USERS)),
             _s(_ms_to_iso(ts)),
             _i(rand_ts_after(ts)),
-            _s(random.choice(_LOCATIONS)),
+            _s(_location_of(tenant)),
         ]
     else:  # PatientUpdate
-        demo_type = random.choice(_DEMOGRAPHIC_TYPES)
+        ts        = _near(k, 30 * 86_400_000)
+        demo_type = random.choices(_UPDATE_DEMOGRAPHIC_TYPES, weights=_UPDATE_DEMOGRAPHIC_WEIGHTS, k=1)[0]
+        # A ReEnrollment update shares (tenant, workflow) with the face Enrollment of k (arm 7).
+        workflow  = _workflow_of(k) if demo_type == "ReEnrollment" else None
+        m = _metadata_vals(tenant, event_type, event_type, "patient-audit-service", ts, workflow)
         vals = m + [
-            _s(random.choice(_PATIENTS)),
+            _s(patient),
             _s(demo_type),
             _s(_rand_uuid()[:12]),
             _s(_rand_uuid()[:12]),
@@ -380,7 +533,7 @@ def _gen_patient_audit_row():
             _arr_id_tuples(_rand_identifiers()),
             _i(rand_ts_after(ts)),
             _s(random.choice(_USERS)),
-            _s(random.choice(_LOCATIONS)),
+            _s(_location_of(tenant)),
         ]
 
     cols = _PAT_AUDIT_COL_MAP[event_type]
@@ -481,97 +634,126 @@ _ACT_COL_MAP = {
 }
 
 
-def _rand_act_matches(n_max=3):
+def _act_matches(k, n_max=3):
+    """Matches for entity k: the patient of k first (so identification activity attaches to a
+    patient of this tenant), then random others."""
     n = random.randint(0, n_max)
-    return [(random.choice(_PATIENTS), _rand_identifiers(1), round(random.uniform(0.6, 1.0), 4)) for _ in range(n)]
+    out = []
+    for i in range(n):
+        pid = _patient_of(k) if i == 0 else random.choice(_PATIENTS)
+        out.append((pid, _rand_identifiers(1), round(random.uniform(0.6, 1.0), 4)))
+    return out
 
 
 def _gen_activity_row():
-    event_type = random.choices(_ACTIVITY_TYPES, weights=_ACTIVITY_WEIGHTS, k=1)[0]
-    tenant     = random.choice(_TENANTS)
-    ts         = rand_ts()
-    m          = _metadata_vals(tenant, event_type, event_type, "activity-service", ts)
+    event_type = random.choices(_ACTIVITY_TYPES, cum_weights=_ACTIVITY_CUM_WEIGHTS, k=1)[0]
+    k          = _pick_entity()
+    tenant     = _tenant_of(k)
+    patient    = _patient_of(k)
 
     if event_type == "PreEnrollIdentification":
+        # Shares (tenant, workflow) with the PatientCreation of k. About a quarter find a
+        # match (SuccessWithDuplicateFound / DuplicateFound); the rest have none ('').
+        ts             = _near(k)
+        m              = _metadata_vals(tenant, event_type, event_type, "activity-service", ts,
+                                        _maybe_empty_workflow(_workflow_of(k)))
         id_tag, id_val = random.choice(_IDENTIFIER_TAGS), _rand_uuid()[:8]
-        match_pid      = random.choice(_PATIENTS)
+        has_match      = random.random() < 0.25
         vals = m + [
             _s(_rand_date()),
             _s(random.choice(_USERS)),
             _s(_ms_to_iso(ts)),
             _i(rand_ts_after(ts)),
-            _s(random.choice(_SOURCES)),
-            _s(random.choice(_LOCATIONS)),
+            _s(random.choice(_PATIENT_SOURCES)),
+            _s(_location_of(tenant)),
             _s(id_tag),
             _s(id_val),
-            _s(match_pid),
-            _arr_id_tuples(_rand_identifiers(1)),
-            _f(round(random.uniform(0.6, 1.0), 4)),
+            _s(random.choice(_PATIENTS) if has_match else ""),
+            _arr_id_tuples(_rand_identifiers(1) if has_match else []),
+            _f(round(random.uniform(0.6, 1.0), 4) if has_match else 0.0),
         ]
     elif event_type == "Identification":
-        matches = _rand_act_matches()
+        ts      = _near(k, 30 * 86_400_000)
+        m       = _metadata_vals(tenant, event_type, event_type, "activity-service", ts,
+                                 _maybe_empty_workflow(_rand_uuid()))
+        matches = _act_matches(k)
         vals = m + [
             _arr_act_matches(matches),
             _s(random.choice(_USERS)),
             _s(_ms_to_iso(ts)),
             _s(_rand_date()),
             _i(rand_ts_after(ts)),
-            _s(random.choice(_SOURCES)),
-            _s(random.choice(_LOCATIONS)),
+            _s(random.choice(_PATIENT_SOURCES)),
+            _s(_location_of(tenant)),
         ]
     elif event_type == "Verification":
+        ts             = _near(k, 30 * 86_400_000)
+        m              = _metadata_vals(tenant, event_type, event_type, "activity-service", ts,
+                                        _maybe_empty_workflow(_rand_uuid()))
         id_tag, id_val = random.choice(_IDENTIFIER_TAGS), _rand_uuid()[:8]
+        matched        = random.random() < 0.85
         vals = m + [
-            _s(random.choice(_PATIENTS)),
+            _s(patient),
             _s(random.choice(_USERS)),
             _s(_ms_to_iso(ts)),
             _i(rand_ts_after(ts)),
-            _s(random.choice(_SOURCES)),
-            _s(random.choice(_LOCATIONS)),
+            _s(random.choice(_PATIENT_SOURCES)),
+            _s(_location_of(tenant)),
             _s(id_tag),
             _s(id_val),
-            _s(random.choice(_PATIENTS)),
-            _arr_id_tuples(_rand_identifiers(1)),
-            _f(round(random.uniform(0.6, 1.0), 4)),
+            _s(patient if matched else ""),
+            _arr_id_tuples(_rand_identifiers(1) if matched else []),
+            _f(round(random.uniform(0.6, 1.0), 4) if matched else 0.0),
         ]
     elif event_type == "DemographicIdentification":
+        ts         = _near(k, 30 * 86_400_000)
+        m          = _metadata_vals(tenant, event_type, event_type, "activity-service", ts,
+                                    _maybe_empty_workflow(_rand_uuid()))
         demo_types = random.sample(_DEMOGRAPHIC_TYPES, random.randint(1, 3))
+        matched    = random.random() < 0.8
         vals = m + [
             _arr_s(demo_types),
             _s(random.choice(_USERS)),
             _s(_ms_to_iso(ts)),
             _i(rand_ts_after(ts)),
-            _s(random.choice(_SOURCES)),
-            _s(random.choice(_LOCATIONS)),
-            _s(random.choice(_PATIENTS)),
-            _arr_id_tuples(_rand_identifiers(1)),
-            _f(round(random.uniform(0.6, 1.0), 4)),
+            _s(random.choice(_PATIENT_SOURCES)),
+            _s(_location_of(tenant)),
+            _s(patient if matched else ""),
+            _arr_id_tuples(_rand_identifiers(1) if matched else []),
+            _f(round(random.uniform(0.6, 1.0), 4) if matched else 0.0),
         ]
     elif event_type == "PreDemographicsUpdateVerification":
+        ts             = _near(k, 30 * 86_400_000)
+        m              = _metadata_vals(tenant, event_type, event_type, "activity-service", ts)
         id_tag, id_val = random.choice(_IDENTIFIER_TAGS), _rand_uuid()[:8]
         vals = m + [
-            _s(random.choice(_PATIENTS)),
+            _s(patient),
             _s(random.choice(_USERS)),
             _s(_ms_to_iso(ts)),
             _i(rand_ts_after(ts)),
-            _s(random.choice(_SOURCES)),
+            _s(random.choice(_PATIENT_SOURCES)),
             _s(id_tag),
             _s(id_val),
-            _s(random.choice(_PATIENTS)),
+            _s(patient),
             _arr_id_tuples(_rand_identifiers(1)),
             _f(round(random.uniform(0.6, 1.0), 4)),
         ]
     elif event_type == "EmergencySearch":
-        matches = _rand_act_matches()
+        ts      = _near(k, 30 * 86_400_000)
+        m       = _metadata_vals(tenant, event_type, event_type, "activity-service", ts,
+                                 _maybe_empty_workflow(_rand_uuid()))
+        matches = _act_matches(k)
         vals = m + [
             _arr_act_matches(matches),
             _s(random.choice(_USERS)),
             _s(_ms_to_iso(ts)),
             _i(rand_ts_after(ts)),
-            _s(random.choice(_SOURCES)),
-            _s(random.choice(_LOCATIONS)),
+            _s(random.choice(_PATIENT_SOURCES)),
+            _s(_location_of(tenant)),
         ]
     else:  # WorkflowStarted
+        ts = _near(k)
+        m  = _metadata_vals(tenant, event_type, event_type, "activity-service", ts)
         vals = m + [
             _s(random.choice(_WORKFLOWS)),
             _s(random.choice(_USERS)),
@@ -599,14 +781,15 @@ _DATA_IMPORT_COLS = _METADATA_COLS + (
 
 
 def _gen_data_import_row():
-    tenant = random.choice(_TENANTS)
-    ts     = rand_ts()
+    k      = _pick_entity()
+    tenant = _tenant_of(k)
+    ts     = _near(k, 30 * 86_400_000)
     m      = _metadata_vals(tenant, "DataImportProcessingResult", "DataImportProcessingResult", "data-import-service", ts)
     result = random.choice(_IMPORT_RESULTS)
     detail = "Duplicate patient record detected" if result == "DUPLICATE" else ""
     vals   = m + [
         _s(_rand_uuid()),
-        _s(random.choice(_PATIENTS)),
+        _s(_patient_of(k)),
         _arr_id_tuples(_rand_identifiers(random.randint(1, 4))),
         _s(result),
         _s(detail),
@@ -672,29 +855,42 @@ _FB_COL_MAP = {
 }
 
 
+def _device_vals():
+    return [
+        _s(_rand_uuid()[:16]),
+        _s(random.choice(_DEVICE_NAMES)),
+        str(random.choice([15, 24, 30])),
+        str(random.randint(480, 1080)),
+        str(random.randint(640, 1920)),
+    ]
+
+
 def _gen_face_biometric_row():
-    event_type = random.choices(_FACE_BIO_TYPES, weights=_FACE_BIO_WEIGHTS, k=1)[0]
-    tenant     = random.choice(_TENANTS)
-    ts         = rand_ts()
-    m          = _metadata_vals(tenant, event_type, event_type, "face-biometric-service", ts)
+    event_type = random.choices(_FACE_BIO_TYPES, cum_weights=_FACE_BIO_CUM_WEIGHTS, k=1)[0]
+    k          = _pick_entity()
+    tenant     = _tenant_of(k)
 
     if event_type == "Enrollment":
+        # (tenant, user, authenticator, catalog) is what 00049 matches deletions on; the
+        # workflow is shared with a ReEnrollment PatientUpdate of the same k (arm 7).
+        ts = _near(k)
+        m  = _metadata_vals(tenant, event_type, event_type, "face-biometric-service", ts,
+                            _maybe_empty_workflow(_workflow_of(k)))
         vals = m + [
-            _s(random.choice(_USERS)),
-            _s(_rand_uuid()),
-            _s(_rand_uuid()),
+            _s(_user_of(k)),
+            _s(_authenticator_of(k)),
+            _s(_catalog_of(k, random.randint(0, 1))),
             _s(random.choice(_USERS)),
             _s(_ms_to_iso(ts)),
             _i(rand_ts_after(ts)),
             _s(_rand_uuid()),
-            _s(random.choice(_SOURCES)),
-            _s(_rand_uuid()[:16]),
-            _s(random.choice(_DEVICE_NAMES)),
-            str(random.choice([15, 24, 30])),
-            str(random.randint(480, 1080)),
-            str(random.randint(640, 1920)),
-        ] + _analysis_result_vals()
+            # ActiveTenants (00044) needs source = 'patient'; a minority use another source
+            # so the Registrar mapping of ReEnrollment (arm 7) is exercised too.
+            _s("patient" if random.random() < 0.85 else "registrar"),
+        ] + _device_vals() + _analysis_result_vals()
     elif event_type == "Identification":
+        ts      = _near(k, 30 * 86_400_000)
+        m       = _metadata_vals(tenant, event_type, event_type, "face-biometric-service", ts)
         n       = random.randint(0, 3)
         matches = [(_rand_uuid(), _rand_uuid(), _rand_uuid(), round(random.uniform(0.6, 1.0), 4)) for _ in range(n)]
         vals = m + [
@@ -702,38 +898,36 @@ def _gen_face_biometric_row():
             _s(random.choice(_USERS)),
             _s(_ms_to_iso(ts)),
             _i(rand_ts_after(ts)),
-            _s(_rand_uuid()[:16]),
-            _s(random.choice(_DEVICE_NAMES)),
-            str(random.choice([15, 24, 30])),
-            str(random.randint(480, 1080)),
-            str(random.randint(640, 1920)),
-        ] + _analysis_result_vals()
+        ] + _device_vals() + _analysis_result_vals()
     elif event_type == "Verification":
+        ts = _near(k, 30 * 86_400_000)
+        m  = _metadata_vals(tenant, event_type, event_type, "face-biometric-service", ts)
         vals = m + [
-            _s(random.choice(_USERS)),
+            _s(_user_of(k)),
             _s(random.choice(_USERS)),
             _s(_ms_to_iso(ts)),
             _i(rand_ts_after(ts)),
-            _s(random.choice(_USERS)),
-            _s(_rand_uuid()),
-            _s(_rand_uuid()),
+            _s(_user_of(k)),
+            _s(_authenticator_of(k)),
+            _s(_catalog_of(k, random.randint(0, 1))),
             _f(round(random.uniform(0.6, 1.0), 4)),
-            _s(_rand_uuid()[:16]),
-            _s(random.choice(_DEVICE_NAMES)),
-            str(random.choice([15, 24, 30])),
-            str(random.randint(480, 1080)),
-            str(random.randint(640, 1920)),
-        ] + _analysis_result_vals()
+        ] + _device_vals() + _analysis_result_vals()
     elif event_type == "Deletion":
+        # Same identifiers as an Enrollment of k. A deletion removes one catalog, so a user
+        # enrolled in two catalogs is only fully deleted once both are deleted (00049).
+        ts = _after_or_before(k)
+        m  = _metadata_vals(tenant, event_type, event_type, "face-biometric-service", ts)
         vals = m + [
-            _s(random.choice(_USERS)),
-            _s(_rand_uuid()),
-            _s(_rand_uuid()),
+            _s(_user_of(k)),
+            _s(_authenticator_of(k)),
+            _s(_catalog_of(k, random.randint(0, 1))),
             _s(random.choice(_USERS)),
             _s(_ms_to_iso(ts)),
             _i(rand_ts_after(ts)),
         ]
     else:  # AnalysisResult
+        ts = _near(k, 30 * 86_400_000)
+        m  = _metadata_vals(tenant, event_type, event_type, "face-biometric-service", ts)
         vals = m + _analysis_result_vals()
 
     cols = _FB_COL_MAP[event_type]
@@ -759,7 +953,18 @@ def _gen_config_audit_row():
     m      = _metadata_vals(tenant, "ConfigurationSnapshot", "ConfigurationSnapshot", "configuration-audit-service", ts)
     action = random.choice(_CONFIG_ACTIONS)
     name   = random.choice(_CONFIG_NAMES)
-    value  = str(round(random.uniform(0.5, 0.99), 4)) if ("threshold" in name or "minimum" in name) else str(random.randint(1, 100))
+    if name == _SETTINGS_NAME:
+        # Snapshots change over time (the view takes the latest per tenant); one in ten
+        # carries no retention value, which leaves the tenant on the 36-month default.
+        if random.random() < 0.10:
+            value = '{"Settings": {}}'
+        else:
+            months = random.choice(_RETENTION_MONTHS)
+            value  = f'{{"Settings": {{"minimumDataRetentionPeriod": {{"Value": {months}}}}}}}'
+    elif "threshold" in name or "minimum" in name:
+        value = str(round(random.uniform(0.5, 0.99), 4))
+    else:
+        value = str(random.randint(1, 100))
     vals   = m + [
         _s(name),
         _s(value),
@@ -792,14 +997,15 @@ _PHOTO_COL_MAP = {
 
 
 def _gen_photo_row():
-    event_type = random.choices(_PHOTO_TYPES, weights=_PHOTO_WEIGHTS, k=1)[0]
-    tenant     = random.choice(_TENANTS)
-    ts         = rand_ts()
+    event_type = random.choices(_PHOTO_TYPES, cum_weights=_PHOTO_CUM_WEIGHTS, k=1)[0]
+    k          = _pick_entity()
+    tenant     = _tenant_of(k)
+    ts         = _near(k, 30 * 86_400_000)
     m          = _metadata_vals(tenant, event_type, event_type, "photo-service", ts)
 
     if event_type == "PhotoAdded":
         vals = m + [
-            _s(random.choice(_PATIENTS)),
+            _s(_patient_of(k)),
             _s(_rand_uuid()),
             _s(random.choice(_USERS)),
             _s(_ms_to_iso(ts)),
@@ -807,7 +1013,7 @@ def _gen_photo_row():
         ]
     else:  # PhotoUpdated
         vals = m + [
-            _s(random.choice(_PATIENTS)),
+            _s(_patient_of(k)),
             _s(random.choice(_USERS)),
             _s(_ms_to_iso(ts)),
             _i(rand_ts_after(ts)),
@@ -836,13 +1042,16 @@ _HL7_COLS = _METADATA_COLS + (
 
 
 def _gen_hl7_row():
-    tenant    = random.choice(_TENANTS)
-    ts        = rand_ts()
+    k         = _pick_entity()
+    tenant    = _tenant_of(k)
+    ts        = _near(k, 30 * 86_400_000)
     m         = _metadata_vals(tenant, "PhotoUpload", "PhotoUpload", "hl7-outbound-service", ts)
     ts_upd    = rand_ts_after(ts)
     errored   = random.random() < 0.05
     processed = (not errored) and random.random() > 0.02
-    hl7_sent  = rand_ts_after(ts_upd) if processed else 0
+    # hl7_outbound_summary (00048) counts a row as unsent when the sent timestamp IS NULL and
+    # it is not processed, so an unsent row carries NULL, not 0.
+    hl7_sent  = rand_ts_after(ts_upd) if processed else None
     vals = m + [
         _s(_rand_uuid()),
         _i(random.randrange(0, 10_000_000, 100)),
@@ -851,10 +1060,54 @@ def _gen_hl7_row():
         _b(errored),
         _i(hl7_sent),
         _s(random.choice(_USERS)),
-        _s(random.choice(_PATIENTS)),
+        _s(_patient_of(k)),
         _b(processed),
     ]
     return "PhotoUpload", _HL7_COLS, "(" + ", ".join(vals) + ")"
+
+
+# ---------------------------------------------------------------------------
+# locations (reference data written by dl-api, 00035; not a Kafka topic)
+# ---------------------------------------------------------------------------
+
+_LOCATION_COLS = (
+    "tenant_id", "id", "external_id", "name", "metadata", "is_archived",
+    "created_by", "created_at", "modified_by", "modified_at",
+)
+_LOCATION_NAMES = ["Main Hospital", "North Clinic", "South Clinic", "ED", "Radiology", "Cardiology",
+                   "Oncology", "Pediatrics", "Registration", "Outpatient Lab"]
+_location_seq = 0
+
+
+def _reset_location_seq() -> None:
+    global _location_seq
+    _location_seq = 0
+
+
+def _gen_location_row():
+    """Emits each (tenant, id) once, in order; the event generators draw location_id from the
+    same per-tenant slice, so every event location resolves. Fixed at len(_LOCATIONS) rows."""
+    global _location_seq
+    i = _location_seq % len(_LOCATIONS)
+    _location_seq += 1
+    tenant = _TENANTS[i // _LOCATIONS_PER_TENANT]
+    created = _ms_to_iso(_TS_MIN_MS + (i % 1000) * 86_400_000)   # 2021-01 to 2023-09
+    created = created.replace("T", " ").replace("Z", ".000000000")
+    archived = i % 17 == 0
+    modified = i % 5 == 0
+    vals = [
+        _s(tenant),
+        _s(_LOCATIONS[i]),
+        _s(f"ext-{i:05d}") if i % 3 else "NULL",
+        _s(f"{random.choice(_LOCATION_NAMES)} {i % _LOCATIONS_PER_TENANT + 1}"),
+        _s(f'{{"timezone": "America/New_York", "floor": {i % 9}}}'),
+        _b(archived),
+        _s("ipa-import"),
+        _s(created),
+        _s("ipa-import") if modified else "NULL",
+        _s(created) if modified else "NULL",
+    ]
+    return "Location", _LOCATION_COLS, "(" + ", ".join(vals) + ")"
 
 
 # ---------------------------------------------------------------------------
@@ -869,7 +1122,11 @@ TABLES = {
     "configuration_audit_events": _gen_config_audit_row,
     "photo_events":               _gen_photo_row,
     "hl7_outbound_events":        _gen_hl7_row,
+    "locations":                  _gen_location_row,
 }
+
+# Reference data, not event volume: one row per (tenant, location), whatever --rows says.
+FIXED_ROWS = {"locations": len(_LOCATIONS)}
 
 
 # ---------------------------------------------------------------------------
@@ -1026,12 +1283,21 @@ def main():
     parser.add_argument("--output-dir", type=str, default="./sql-output",
                         help="Output directory (default: ./sql-output)")
     parser.add_argument("--tables",     nargs="*", default=None,
-                        help="Specific tables to generate (default: all 7)")
+                        help="Specific tables to generate (default: all 8, locations included)")
+    parser.add_argument("--entity-pool", type=int, default=None,
+                        help="Size of the shared entity space (tenant/patient/workflow/authenticator "
+                             "keys reused across events). Default: rows/10, 100..200000. Smaller "
+                             "means more cross-event matches per row.")
     parser.add_argument("--rows-map",   nargs="*", default=None, metavar="TABLE=N",
                         help="Per-table row overrides: TABLE=N ...")
     parser.add_argument("--format",     choices=["sql", "gzip-csv"], default="sql",
                         help="Output format: sql (default) or gzip-csv")
+    parser.add_argument("--seed",       type=int, default=None,
+                        help="RNG seed for row generation (pool generation always uses seed 42)")
     args = parser.parse_args()
+
+    if args.seed is not None:
+        random.seed(args.seed)
 
     if args.rows < 1:
         parser.error("--rows must be >= 1")
@@ -1043,7 +1309,7 @@ def main():
     if invalid:
         parser.error(f"Unknown tables: {invalid}. Valid: {list(TABLES.keys())}")
 
-    rows_map = {}
+    rows_map = dict(FIXED_ROWS)
     if args.rows_map:
         for entry in args.rows_map:
             if "=" not in entry:
@@ -1057,9 +1323,17 @@ def main():
                 parser.error(f"--rows-map row count must be integer, got: {n!r}")
             if rows_map[table] < 1:
                 parser.error(f"--rows-map row count must be >= 1 for {table}")
+    if "locations" in rows_map and rows_map["locations"] > FIXED_ROWS["locations"]:
+        parser.error(f"--rows-map locations must be <= {FIXED_ROWS['locations']} "
+                     "(one row per tenant and location id)")
+
+    biggest = max([args.rows] + [n for t, n in rows_map.items() if t != "locations"])
+    set_entity_pool(args.entity_pool if args.entity_pool else max(100, biggest // 10))
+    _reset_location_seq()
 
     try:
         _validate_generators()
+        _reset_location_seq()
     except AssertionError as e:
         print(f"ERROR: column count mismatch — {e}", file=sys.stderr)
         raise SystemExit(1)
