@@ -103,6 +103,15 @@ def _find_targets(input_dir: str, tables_filter: list | None) -> dict:
     return result
 
 
+# Tables that live outside the --database (kept in step with TABLE_DATABASES in generate_data.py;
+# SQL files already carry the database in their INSERT statements).
+_TABLE_DATABASES = {"idv_proofing_events_silver_mv": "icp_idv"}
+
+
+def _database_for(table_name: str, default: str) -> str:
+    return _TABLE_DATABASES.get(table_name, default)
+
+
 def _send_csv_chunk(rows: list, header: list, query: str, url: str,
                     creds: str, ctx) -> None:
     """Gzip a batch of CSV rows in memory and POST to ClickHouse."""
@@ -129,7 +138,7 @@ def _load_csv_file(filepath: str, table_name: str, csv_chunk_rows: int,
 
         if not dry_run:
             col_list = ", ".join(header)
-            query  = f"INSERT INTO {database}.{table_name} ({col_list}) FORMAT CSVWithNames"
+            query  = f"INSERT INTO {_database_for(table_name, database)}.{table_name} ({col_list}) FORMAT CSVWithNames"
             scheme = "https" if secure else "http"
             url    = f"{scheme}://{host}:{port}/?{urllib.parse.urlencode({'query': query})}"
             creds  = base64.b64encode(f"{user}:{password}".encode()).decode()

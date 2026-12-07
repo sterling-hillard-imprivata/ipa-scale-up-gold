@@ -12,9 +12,9 @@ Usage:
     python check_views.py --rows 100000 --keep    # bigger run, keep the database for poking
     python check_views.py --migrations <dir> --clickhouse <path>
 
-Not applied: 00020 and 00042 (users, grants), 00026 (grant), 00029, 00030, 00033, 00034 (other products),
-00050 and 00052 (read icp_idv, which this project does not generate). Exit status is 1 if
-any check fails or any step errors.
+Not applied: 00020, 00036 and 00043 (users, roles, grants), 00026 (grant), 00029, 00030, 00033, 00034
+(other products). 00051 and 00053 read icp_idv, so a stub of that table is created and filled with
+generated rows. Exit status is 1 if any check fails or any step errors.
 """
 
 import argparse
@@ -30,18 +30,42 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MIGRATIONS = os.path.normpath(os.path.join(
     HERE, "..", "..", "..", "infra", "helm", "ch-schema-manager", "migrations"))
 
-# Bronze and Silver/Gold migrations that depend only on patient_secure (00029 and 00033 alter other products' tables).
-APPLY = [21, 22, 23, 24, 25, 27, 28, 31, 32] + list(range(35, 42)) + \
-        [43, 44, 45, 46, 47, 48, 49, 51]
+# Bronze and Silver/Gold migrations that depend only on patient_secure and icp_idv (00029 and 00033
+# alter other products' tables). 00036 and 00043 create users and grants, so they are not applied.
+APPLY = [21, 22, 23, 24, 25, 27, 28, 31, 32, 35] + list(range(37, 43)) + list(range(44, 54))
+
+# Stand-in for the IDV pipeline's table, which 00051 reads; same columns and engine as the one
+# tools/test-ps-migrations-local.sh stubs.
+ICP_IDV_STUB = """
+CREATE DATABASE IF NOT EXISTS icp_idv;
+CREATE TABLE IF NOT EXISTS icp_idv.idv_proofing_events_silver_mv
+(
+    event_type          String,
+    metadata_tenantId   String,
+    metadata_eventName  String,
+    metadata_actionType String,
+    inquiry_id          String,
+    template_type       String,
+    env                 String,
+    completed_at_ts     Nullable(DateTime64(3)),
+    occurred_at         DateTime64(3),
+    verification_count  UInt32
+) ENGINE = ReplacingMergeTree ORDER BY (metadata_tenantId, occurred_at, inquiry_id);
+"""
 
 # 26.11 returns wrong activity_extract counts with filter push-down on (see the design
 # overview, section 7); the views are correct with it off.
 CH_SETTINGS = ["--query_plan_filter_push_down=0", "--max_memory_usage=0"]
 
+# entitlements_usage is a parameterized view; the window covers all generated timestamps.
+ENT_USAGE = ("SELECT sum(entitlement_usage) FROM patient_secure.entitlements_usage("
+             "tenants=[], source='', start_datetime=toDateTime64('2021-01-01 00:00:00', 3, 'UTC'), "
+             "end_datetime=toDateTime64('2027-01-01 00:00:00', 3, 'UTC')) WHERE entitlement_type = '{t}'")
+
 # (name, SQL returning one number, minimum). Each pins one branch of a view that the
 # generator has to reach; the comment says which migration it protects.
 CHECKS = [
-    # 00043 activity_extract arms
+    # 00044 activity_extract arms
     ("activity_extract: Enrollment/Success (arm 1)",
      "SELECT count() FROM patient_secure.activity_extract WHERE activity_type='Enrollment' AND activity_subtype='Success'", 1),
     ("activity_extract: Enrollment/SuccessWithDuplicateFound (arm 1)",
@@ -66,12 +90,12 @@ CHECKS = [
      "SELECT count() FROM patient_secure.activity_extract WHERE location_name IS NOT NULL", 1),
     ("activity_extract: location_id without a locations row is NULL",
      "SELECT count() FROM patient_secure.activity_extract WHERE location_id != '' AND location_name IS NULL", 0),
-    # 00039 + 00044
-    ("configuration_settings_silver: retention parsed from custom-settings (00039)",
+    # 00040 + 00045
+    ("configuration_settings_silver: retention parsed from custom-settings (00040)",
      "SELECT count() FROM patient_secure.configuration_settings_silver WHERE data_retention_period_months IS NOT NULL", 1),
     ("configuration_settings_silver: snapshot without a retention value is NULL",
      "SELECT count() FROM patient_secure.configuration_settings_silver WHERE data_retention_period_months IS NULL", 1),
-    ("inactive_patients returns rows (00044)",
+    ("inactive_patients returns rows (00045)",
      "SELECT count() FROM patient_secure.inactive_patients", 1),
     ("inactive_patients: some patients are still active (not every patient listed)",
      # a join of two one-row subqueries: a scalar subquery over the UNION ALL activity_extract printed
@@ -82,7 +106,7 @@ CHECKS = [
      "SELECT uniqExact(ip.tenant_id) FROM patient_secure.inactive_patients ip INNER JOIN "
      "(SELECT tenant_id FROM patient_secure.configuration_settings_silver WHERE data_retention_period_months IS NOT NULL "
      " AND data_retention_period_months != 36) c ON ip.tenant_id = c.tenant_id", 1),
-    # 00045 / 00046 / 00047
+    # 00046 / 00047 / 00048
     ("audit_extract: PatientCreation",
      "SELECT count() FROM patient_secure.audit_extract WHERE event_type='PatientCreation'", 1),
     ("audit_extract: PatientSearch",
@@ -102,14 +126,14 @@ CHECKS = [
      "SELECT count() FROM patient_secure.patient_update_history", 1),
     ("imported_data returns rows",
      "SELECT count() FROM patient_secure.imported_data", 1),
-    # 00048
+    # 00049
     ("hl7_outbound_summary: failed_count",
      "SELECT sum(failed_count) FROM patient_secure.hl7_outbound_summary", 1),
     ("hl7_outbound_summary: successful_count",
      "SELECT sum(successful_count) FROM patient_secure.hl7_outbound_summary", 1),
     ("hl7_outbound_summary: unsent_count (needs NULL sent timestamp and not processed)",
      "SELECT sum(unsent_count) FROM patient_secure.hl7_outbound_summary", 1),
-    # 00049
+    # 00050
     ("face_biometric_enrollment_licenses returns rows (enrollments on or after 2025-01-01)",
      "SELECT count() FROM patient_secure.face_biometric_enrollment_licenses", 1),
     ("face_biometric_enrollment_licenses: fully deleted users have deleted_at and license_end_date",
@@ -118,7 +142,22 @@ CHECKS = [
      "SELECT count() FROM patient_secure.face_biometric_enrollment_licenses WHERE deleted_at IS NULL", 1),
     ("face_biometric_enrollment_licenses: a deletion earlier than its enrollment is kept (parity with V1.155)",
      "SELECT count() FROM patient_secure.face_biometric_enrollment_licenses WHERE deleted_at < enrolled_at", 1),
-    # 00051
+    # 00052
+    # 00051 / 00053 (read icp_idv)
+    ("idv_entitlement_inquiries returns rows",
+     "SELECT count() FROM patient_secure.idv_entitlement_inquiries", 1),
+    ("idv_entitlement_inquiries: only finished inquiries (one row per inquiry_id)",
+     "SELECT count() - uniqExact(tenant_id, inquiry_id) FROM patient_secure.idv_entitlement_inquiries", 0),
+    ("idv_entitlement_inquiries: unfinished or zero-verification inquiries excluded",
+     "SELECT count() FROM patient_secure.idv_entitlement_inquiries WHERE inquiry_id IN "
+     "(SELECT inquiry_id FROM icp_idv.idv_proofing_events_silver_mv GROUP BY inquiry_id "
+     " HAVING countIf(event_type = 'inquiryCompleted' AND verification_count > 0) = 0)", 0),
+    ("entitlements_usage: patient-secure-idv > 0",
+     ENT_USAGE.format(t="patient-secure-idv"), 1),
+    ("entitlements_usage: eam-idv > 0",
+     ENT_USAGE.format(t="eam-idv"), 1),
+    ("entitlements_usage: patient-secure-identity > 0",
+     ENT_USAGE.format(t="patient-secure-identity"), 1),
     ("activity_summary returns rows",
      "SELECT count() FROM patient_secure.activity_summary", 1),
 ]
@@ -173,7 +212,8 @@ def main():
 
         print(f"Applying {len(files)} migrations to a scratch database...")
         _ch(args.clickhouse, db, ["--multiquery"], stdin="CREATE DATABASE IF NOT EXISTS patient_secure;\n"
-                  "CREATE ROLE IF NOT EXISTS confluent_sink, ps_analytics_read;\n")  # targets of the Bronze GRANTs
+                  "CREATE ROLE IF NOT EXISTS confluent_sink, ps_analytics_read;\n"  # targets of the Bronze GRANTs
+                  + ICP_IDV_STUB)
         for n in sorted(files):
             try:
                 _ch(args.clickhouse, db, ["--multiquery"], stdin=up_section(files[n]))
@@ -184,7 +224,10 @@ def main():
         gen = subprocess.run(
             [sys.executable, os.path.join(HERE, "generate_data.py"), "--rows", str(args.rows),
              "--seed", str(args.seed), "--tenant-prefix", args.tenant_prefix,
-             "--output-dir", sql_dir],
+             "--output-dir", sql_dir,
+             "--tables", "patient_audit_events", "activity_events", "data_import_events",
+             "face_biometric_events", "configuration_audit_events", "photo_events",
+             "hl7_outbound_events", "locations", "idv_proofing_events_silver_mv"],
             capture_output=True, text=True)
         if gen.returncode != 0:
             sys.exit(f"ERROR: generate_data.py failed:\n{gen.stdout[-1000:]}\n{gen.stderr[-1000:]}")

@@ -17,7 +17,7 @@ from generate_data import (
     _FACE_BIO_TYPES, _FACE_BIO_WEIGHTS,
     _PHOTO_TYPES, _PHOTO_WEIGHTS,
     _TS_MIN_MS, _TS_MAX_MS,
-    TABLES, FIXED_ROWS,
+    TABLES, FIXED_ROWS, TABLE_DATABASES, OPT_IN_TABLES, _gen_idv_row,
     _LOCATIONS, _LOCATIONS_PER_TENANT, _TENANTS, _SETTINGS_NAME,
     _PATIENTS, _tenant_of, _patient_of, _workflow_of, _user_of, _authenticator_of,
     _base_ts, _after_or_before, set_entity_pool, _reset_location_seq, set_tenant_prefix,
@@ -580,7 +580,7 @@ def _unq(raw):
 
 class TestInactivePatientsPrerequisites(unittest.TestCase):
     """
-    The conditions patient_secure.inactive_patients (00044) needs to return rows.
+    The conditions patient_secure.inactive_patients (00045) needs to return rows.
     Proven against the real views by check_views.py; these tests keep the generator from drifting.
     """
 
@@ -603,7 +603,7 @@ class TestInactivePatientsPrerequisites(unittest.TestCase):
         self.assertLess(_TS_MIN_MS, cutoff_ms)
 
     def test_timestamps_reach_2025_for_license_counting(self):
-        """00049 counts only enrollments created on or after 2025-01-01."""
+        """00050 counts only enrollments created on or after 2025-01-01."""
         jan_2025_ms = 1_735_689_600_000
         self.assertGreater(_TS_MAX_MS, jan_2025_ms + 365 * 86_400_000)
         late = [int(f["metadata_occurredAt"]) for t, f in _rows(_gen_face_biometric_row, 600) if t == "Enrollment"]
@@ -611,7 +611,7 @@ class TestInactivePatientsPrerequisites(unittest.TestCase):
         self.assertTrue(any(ts < jan_2025_ms for ts in late))
 
     def test_custom_settings_rows_carry_a_retention_value_the_view_can_read(self):
-        """configuration_settings_silver (00039) keeps name = 'custom-settings' and reads
+        """configuration_settings_silver (00040) keeps name = 'custom-settings' and reads
         Settings.minimumDataRetentionPeriod.Value."""
         with_value, without_value = 0, 0
         for _t, f in _rows(_gen_config_audit_row, 600):
@@ -698,7 +698,7 @@ class TestCorrelatedEntities(unittest.TestCase):
                     self.assertEqual(_tenant_of(k), _unq(f["metadata_tenantId"]))
 
     def test_face_deletion_matches_enrollment_keys(self):
-        """00049 joins on (tenant, user, authenticator, catalog)."""
+        """00050 joins on (tenant, user, authenticator, catalog)."""
         enrolled = {(_unq(f["metadata_tenantId"]), _unq(f["enrollment_userId"]),
                      _unq(f["enrollment_authenticatorId"]), _unq(f["enrollment_catalogId"]))
                     for t, f in _rows(_gen_face_biometric_row, 6000) if t == "Enrollment"}
@@ -708,7 +708,7 @@ class TestCorrelatedEntities(unittest.TestCase):
         self.assertGreater(len(enrolled & deleted), 10)
 
     def test_some_deletions_precede_their_entity(self):
-        """The Snowflake-parity case in 00049: a deletion earlier than its enrollment."""
+        """The Snowflake-parity case in 00050: a deletion earlier than its enrollment."""
         before = sum(1 for k in range(2000) if _after_or_before(k) < _base_ts(k))
         self.assertGreater(before, 50)
         self.assertLess(before, 400)
@@ -746,7 +746,7 @@ class TestHl7Flags(unittest.TestCase):
         set_entity_pool(1000)
 
     def test_unsent_rows_have_null_sent_timestamp(self):
-        """00048 counts unsent as isNull(hl7_sent_timestamp) AND NOT processed; 0 is not NULL."""
+        """00049 counts unsent as isNull(hl7_sent_timestamp) AND NOT processed; 0 is not NULL."""
         rows = [f for _t, f in _rows(_gen_hl7_row, 3000)]
         unprocessed = [f for f in rows if f["photo_upload_processed"] == "0"]
         processed   = [f for f in rows if f["photo_upload_processed"] == "1"]
@@ -758,6 +758,37 @@ class TestHl7Flags(unittest.TestCase):
         rows = [f for _t, f in _rows(_gen_hl7_row, 3000)]
         self.assertTrue(any(f["photo_upload_errored"] == "1" for f in rows))
         self.assertTrue(any(f["photo_upload_errored"] == "0" and f["photo_upload_processed"] == "0" for f in rows))
+
+
+class TestIdvProofingEvents(unittest.TestCase):
+    """00051 keeps inquiryCompleted rows whose event name and action type agree and that have
+    verification_count > 0; 00053 counts env = 'prod' rows by template type."""
+    def setUp(self):
+        random.seed(11)
+        set_entity_pool(1000)
+
+    def _rows(self, n=4000):
+        return [f for _t, f in _rows(_gen_idv_row, n)]
+
+    def test_lives_in_icp_idv_and_is_opt_in(self):
+        self.assertEqual(TABLE_DATABASES["idv_proofing_events_silver_mv"], "icp_idv")
+        self.assertIn("idv_proofing_events_silver_mv", OPT_IN_TABLES)
+
+    def test_finished_inquiries_cover_both_entitlement_template_groups(self):
+        finished = [f for f in self._rows()
+                    if _unq(f["event_type"]) == "inquiryCompleted"
+                    and _unq(f["metadata_eventName"]) == "inquiry:" + _unq(f["metadata_actionType"])
+                    and f["verification_count"] != "0" and _unq(f["env"]) == "prod"]
+        templates = {_unq(f["template_type"]) for f in finished}
+        self.assertTrue({"patient-account", "patient-enroll"} <= templates)
+        self.assertTrue({"sspr", "epcs"} <= templates)
+
+    def test_rows_the_predicate_must_exclude_occur(self):
+        rows = self._rows()
+        self.assertTrue(any(_unq(f["event_type"]) != "inquiryCompleted" for f in rows))
+        self.assertTrue(any(f["verification_count"] == "0" for f in rows))
+        self.assertTrue(any(_unq(f["env"]) != "prod" for f in rows))
+        self.assertTrue(any(f["completed_at_ts"] == "NULL" for f in rows))
 
 
 class TestLocations(unittest.TestCase):

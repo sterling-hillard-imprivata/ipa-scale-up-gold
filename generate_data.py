@@ -71,13 +71,13 @@ _IDENTIFIER_TAGS  = ["MRN", "SSN_LAST4", "DOB_HASH", "FINGERPRINT_ID", "EXTERNAL
 _ASSURANCE_LEVELS = ["LOW", "MEDIUM", "HIGH"]
 _SEXES            = ["M", "F", "U"]
 _SOURCES          = ["IPA", "EHR", "PORTAL", "KIOSK", "MOBILE"]
-# Source labels that activity_extract and audit_extract map explicitly (00043, 00045);
+# Source labels that activity_extract and audit_extract map explicitly (00044, 00046);
 # anything else passes through as created_by. 'ID proofing' is deliberately not masked.
 _PATIENT_SOURCES  = ["Data import", "Account creation", "Account access", "Remote enrollment",
                      "Kiosk", "ID proofing", "Registrar"]
 _CONFIG_ACTIONS   = ["CREATE", "UPDATE", "DELETE", "READ"]
-# configuration_settings_silver (00039) keeps only name = 'custom-settings' and reads
-# Settings.minimumDataRetentionPeriod.Value from the JSON value; inactive_patients (00044)
+# configuration_settings_silver (00040) keeps only name = 'custom-settings' and reads
+# Settings.minimumDataRetentionPeriod.Value from the JSON value; inactive_patients (00045)
 # falls back to 36 months for any tenant without one.
 _SETTINGS_NAME    = "custom-settings"
 _CONFIG_NAMES     = [
@@ -90,7 +90,7 @@ _RETENTION_MONTHS = [12, 24, 36, 48, 60]
 _IMPORT_RESULTS   = ["SUCCESS", "PARTIAL_SUCCESS", "FAILED", "DUPLICATE"]
 _DEMOGRAPHIC_TYPES = ["FIRST_NAME", "LAST_NAME", "DATE_OF_BIRTH", "SEX", "MRN"]
 # PatientUpdate.updatedDemographicType: 'Photo' becomes event_type 'PhotoUpdate' in
-# audit_extract (00045); 'ReEnrollment' feeds activity_extract arm 7 (00043).
+# audit_extract (00046); 'ReEnrollment' feeds activity_extract arm 7 (00044).
 _UPDATE_DEMOGRAPHIC_TYPES   = _DEMOGRAPHIC_TYPES + ["Photo", "ReEnrollment"]
 _UPDATE_DEMOGRAPHIC_WEIGHTS = [15.0, 15.0, 10.0, 10.0, 10.0, 25.0, 15.0]
 _DEVICE_NAMES     = ["iPad Pro", "iPad Air", "Samsung Galaxy Tab", "Surface Pro"]
@@ -105,9 +105,9 @@ _LAST_NAMES       = ["Smith", "Johnson", "Williams", "Brown", "Jones", "Garcia"]
 _TS_MIN_MS = 1_609_459_200_000  # 2021-01-01T00:00:00Z in ms
 _TS_MAX_MS = 1_796_083_200_000  # 2026-12-01T00:00:00Z in ms
 # Range spans 2021 to 2026-12. Two views need both ends of it:
-#   - inactive_patients (00044): activity older than now() minus 36 months (about Dec 2023)
+#   - inactive_patients (00045): activity older than now() minus 36 months (about Dec 2023)
 #     makes a patient inactive, so events must predate that.
-#   - face_biometric_enrollment_licenses (00049): counts only enrollments created on or
+#   - face_biometric_enrollment_licenses (00050): counts only enrollments created on or
 #     after 2025-01-01, so events must also postdate that.
 
 
@@ -199,7 +199,7 @@ def _near(k: int, max_offset_ms: int = 3_600_000) -> int:
 
 def _after_or_before(k: int) -> int:
     """A deletion time for entity k: 10% fall before the base time (a deletion that precedes
-    its enrollment, which 00049 counts like Snowflake V1.155), the rest 1 to 400 days after."""
+    its enrollment, which 00050 counts like Snowflake V1.155), the rest 1 to 400 days after."""
     day = 86_400_000
     if random.random() < 0.10:
         t = _base_ts(k) - random.randint(1, 30) * day
@@ -883,7 +883,7 @@ def _gen_face_biometric_row():
     tenant     = _tenant_of(k)
 
     if event_type == "Enrollment":
-        # (tenant, user, authenticator, catalog) is what 00049 matches deletions on; the
+        # (tenant, user, authenticator, catalog) is what 00050 matches deletions on; the
         # workflow is shared with a ReEnrollment PatientUpdate of the same k (arm 7).
         ts = _near(k)
         m  = _metadata_vals(tenant, event_type, event_type, "face-biometric-service", ts,
@@ -896,7 +896,7 @@ def _gen_face_biometric_row():
             _s(_ms_to_iso(ts)),
             _i(rand_ts_after(ts)),
             _s(_rand_uuid()),
-            # ActiveTenants (00044) needs source = 'patient'; a minority use another source
+            # ActiveTenants (00045) needs source = 'patient'; a minority use another source
             # so the Registrar mapping of ReEnrollment (arm 7) is exercised too.
             _s("patient" if random.random() < 0.85 else "registrar"),
         ] + _device_vals() + _analysis_result_vals()
@@ -926,7 +926,7 @@ def _gen_face_biometric_row():
         ] + _device_vals() + _analysis_result_vals()
     elif event_type == "Deletion":
         # Same identifiers as an Enrollment of k. A deletion removes one catalog, so a user
-        # enrolled in two catalogs is only fully deleted once both are deleted (00049).
+        # enrolled in two catalogs is only fully deleted once both are deleted (00050).
         ts = _after_or_before(k)
         m  = _metadata_vals(tenant, event_type, event_type, "face-biometric-service", ts)
         vals = m + [
@@ -1061,7 +1061,7 @@ def _gen_hl7_row():
     ts_upd    = rand_ts_after(ts)
     errored   = random.random() < 0.05
     processed = (not errored) and random.random() > 0.02
-    # hl7_outbound_summary (00048) counts a row as unsent when the sent timestamp IS NULL and
+    # hl7_outbound_summary (00049) counts a row as unsent when the sent timestamp IS NULL and
     # it is not processed, so an unsent row carries NULL, not 0.
     hl7_sent  = rand_ts_after(ts_upd) if processed else None
     vals = m + [
@@ -1123,6 +1123,62 @@ def _gen_location_row():
 
 
 # ---------------------------------------------------------------------------
+# icp_idv.idv_proofing_events_silver_mv (IDV proofing events; not a patient_secure table)
+# ---------------------------------------------------------------------------
+# idv_entitlement_inquiries (00051) and entitlements_usage (00053) read this table from the
+# icp_idv database, where the IDV pipeline owns it. It is generated only when named in --tables,
+# and only for a sandbox: a shared cluster's copy is populated by that pipeline.
+
+_IDV_COLS = (
+    "event_type", "metadata_tenantId", "metadata_eventName", "metadata_actionType",
+    "inquiry_id", "template_type", "env", "completed_at_ts", "occurred_at", "verification_count",
+)
+# the four template types entitlements_usage counts as patient-secure-idv, then the four it
+# counts as eam-idv
+_IDV_TEMPLATES = ["patient-account", "patient-enroll", "patient-enroll-ial2", "patient-account-ial1",
+                  "sspr", "epcs", "help-desk", "carelink"]
+_IDV_TEMPLATE_WEIGHTS = [30.0, 25.0, 5.0, 5.0, 15.0, 10.0, 5.0, 5.0]
+_IDV_FINAL_STATES = ["SUCCEEDED", "FAILED", "EXPIRED"]
+_IDV_FINAL_WEIGHTS = [80.0, 15.0, 5.0]
+_IDV_NOISE_RATE = 0.15      # rows the finished-inquiry predicate must exclude
+_IDV_SANDBOX_RATE = 0.10    # env != 'prod', excluded by entitlements_usage
+
+
+def _ms_to_dt64(ms: int) -> str:
+    return datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S.") + f"{ms % 1000:03d}"
+
+
+def _gen_idv_row():
+    k        = _pick_entity()
+    tenant   = _tenant_of(k)
+    occurred = _near(k, 30 * 86_400_000)
+    template = random.choices(_IDV_TEMPLATES, _IDV_TEMPLATE_WEIGHTS)[0]
+    env      = "sandbox" if random.random() < _IDV_SANDBOX_RATE else "prod"
+    state    = random.choices(_IDV_FINAL_STATES, _IDV_FINAL_WEIGHTS)[0]
+    event_type, event_name, action_type = "inquiryCompleted", f"inquiry:{state}", state
+    completed, verifications = occurred, random.randint(1, 3)
+    if random.random() < _IDV_NOISE_RATE:
+        # each variant fails one clause of the finished-inquiry predicate
+        variant = random.choice(["created", "no_verification", "mismatched_state"])
+        if variant == "created":
+            event_type, event_name, action_type, completed = "inquiryCreated", "inquiry:CREATED", "CREATED", None
+        elif variant == "no_verification":
+            verifications = 0
+        else:
+            action_type = "SUCCEEDED" if state != "SUCCEEDED" else "FAILED"
+    elif random.random() < 0.2:
+        completed = None    # the view falls back to occurred_at
+    vals = [
+        _s(event_type), _s(tenant), _s(event_name), _s(action_type),
+        _s(_mix(4, k)), _s(template), _s(env),
+        "NULL" if completed is None else _s(_ms_to_dt64(completed)),
+        _s(_ms_to_dt64(occurred)),
+        _i(verifications),
+    ]
+    return event_type, _IDV_COLS, "(" + ", ".join(vals) + ")"
+
+
+# ---------------------------------------------------------------------------
 # Table registry
 # ---------------------------------------------------------------------------
 
@@ -1135,7 +1191,12 @@ TABLES = {
     "photo_events":               _gen_photo_row,
     "hl7_outbound_events":        _gen_hl7_row,
     "locations":                  _gen_location_row,
+    "idv_proofing_events_silver_mv": _gen_idv_row,
 }
+
+# Tables that live outside patient_secure, and tables generated only when named in --tables.
+TABLE_DATABASES = {"idv_proofing_events_silver_mv": "icp_idv"}
+OPT_IN_TABLES = {"idv_proofing_events_silver_mv"}
 
 # Reference data, not event volume: one row per (tenant, location), whatever --rows says.
 FIXED_ROWS = {"locations": len(_LOCATIONS)}
@@ -1215,7 +1276,7 @@ def write_sql(table_name: str, gen_fn, rows: int, batch_size: int, out_dir: str)
                 for cols, row_list in by_cols.items():
                     col_list = ", ".join(cols)
                     values   = ",\n    ".join(row_list)
-                    f.write(f"INSERT INTO patient_secure.{table_name} ({col_list}) VALUES\n    {values};\n\n")
+                    f.write(f"INSERT INTO {TABLE_DATABASES.get(table_name, 'patient_secure')}.{table_name} ({col_list}) VALUES\n    {values};\n\n")
                 written += chunk
                 if written % report_every == 0 or written == rows:
                     elapsed = time.monotonic() - t0
@@ -1295,7 +1356,8 @@ def main():
     parser.add_argument("--output-dir", type=str, default="./sql-output",
                         help="Output directory (default: ./sql-output)")
     parser.add_argument("--tables",     nargs="*", default=None,
-                        help="Specific tables to generate (default: all 8, locations included)")
+                        help="Specific tables to generate (default: the 8 patient_secure tables, locations included; "
+                             "idv_proofing_events_silver_mv, written to icp_idv, only when named)")
     parser.add_argument("--tenant-prefix", default="tenant_",
                         help="Tenant id prefix: tenants are <prefix>0001..<prefix>0050 (default: tenant_). "
                              "Use a distinct one to load beside earlier generated data.")
@@ -1323,7 +1385,7 @@ def main():
     if args.batch_size < 1:
         parser.error("--batch-size must be >= 1")
 
-    target_tables = args.tables if args.tables else list(TABLES.keys())
+    target_tables = args.tables if args.tables else [t for t in TABLES if t not in OPT_IN_TABLES]
     invalid = [t for t in target_tables if t not in TABLES]
     if invalid:
         parser.error(f"Unknown tables: {invalid}. Valid: {list(TABLES.keys())}")
