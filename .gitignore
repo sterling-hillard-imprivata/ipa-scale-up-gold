@@ -11,3 +11,4 @@ ipa-topic-schemas/
 *.vtt
 *.csv
 clickhouse
+csv-output-1m/
