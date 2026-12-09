@@ -11,7 +11,7 @@ Subcommands (all take --prefix P, the tenant prefix of one generate_data.py load
 tenant_00, the old default tenants):
     preflight    version, which objects exist, and per Bronze table how many rows carry the
                  prefix versus anything else. Run it BEFORE loading.
-    check        run the same 34 view checks as check_views.py with a cold and a warm timing
+    check        run the same view checks as check_views.py (all but the icp_idv ones) with a cold and a warm timing
                  each. With --prefix the checks see only that load's tenants (the views are
                  filtered by tenant_id), so earlier data does not distort counts; without it
                  they see everything.

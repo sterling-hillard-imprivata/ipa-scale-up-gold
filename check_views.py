@@ -143,6 +143,14 @@ CHECKS = [
     ("face_biometric_enrollment_licenses: a deletion earlier than its enrollment is kept (parity with V1.155)",
      "SELECT count() FROM patient_secure.face_biometric_enrollment_licenses WHERE deleted_at < enrolled_at", 1),
     # 00052
+    ("activity_summary returns rows",
+     "SELECT count() FROM patient_secure.activity_summary", 1),
+]
+
+# Run by check_views.py only. cloud_check.py imports CHECKS and rewrites every patient_secure.<view> into a
+# tenant-scoped subquery, which cannot express a parameterized view, and icp_idv is the real pipeline's
+# table there, not this project's stub.
+IDV_CHECKS = [
     # 00051 / 00053 (read icp_idv)
     ("idv_entitlement_inquiries returns rows",
      "SELECT count() FROM patient_secure.idv_entitlement_inquiries", 1),
@@ -158,8 +166,6 @@ CHECKS = [
      ENT_USAGE.format(t="eam-idv"), 1),
     ("entitlements_usage: patient-secure-identity > 0",
      ENT_USAGE.format(t="patient-secure-identity"), 1),
-    ("activity_summary returns rows",
-     "SELECT count() FROM patient_secure.activity_summary", 1),
 ]
 
 
@@ -241,8 +247,8 @@ def main():
                 print(f"  {name:<36} {os.path.getsize(os.path.join(sql_dir, name)) / 1_048_576:>8.0f} MB  {time.monotonic() - t0:>6.1f}s", flush=True)
 
         print()
-        width = max(len(c[0]) for c in CHECKS)
-        for name, sql, minimum in CHECKS:
+        width = max(len(c[0]) for c in CHECKS + IDV_CHECKS)
+        for name, sql, minimum in CHECKS + IDV_CHECKS:
             t0 = time.monotonic()
             try:
                 out = _ch(args.clickhouse, db, ["--query", sql]).strip()
