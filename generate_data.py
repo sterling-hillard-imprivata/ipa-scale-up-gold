@@ -46,12 +46,33 @@ import uuid
 # reproducible without touching this constant.
 random.seed(42)
 
+DAY_MS = 86_400_000
+MONTH_MS = 30 * DAY_MS
+
+# Multiplier that spreads consecutive integers across a 96-bit range (2^64 / golden ratio).
+# Used to turn an index into a UUID that looks random but is the same on every run.
+_SPREAD = 0x9E3779B97F4A7C15
+
+# Top 32 bits of the UUIDs made by _derived_uuid(). Each kind of id gets its own number so
+# a workflow id can never equal an authenticator id derived from the same k.
+_NS_LOCATION = 0x10C
+_NS_WORKFLOW = 1
+_NS_AUTHENTICATOR = 2
+_NS_CATALOG = 3
+_NS_INQUIRY = 4
+
+
+def _derived_uuid(namespace: int, n: int) -> str:
+    """A UUID that depends only on (namespace, n)."""
+    return str(uuid.UUID(int=(namespace << 96) | (n * _SPREAD % (1 << 96))))
+
+
 _TENANTS   = [f"tenant_{i:04d}" for i in range(1, 51)]
 # Location ids are UUID text, as in patient_secure.locations (00035). Each tenant
-# owns a fixed slice of 40, so an event's location_id resolves in the locations
+# owns a fixed slice Yes of 40, so an event's location_id resolves in the locations
 # join of activity_extract (tenant_id, location_id) = (tenant_id, id).
 _LOCATIONS_PER_TENANT = 40
-_LOCATIONS = [str(uuid.UUID(int=(0x10C << 96) | (i * 0x9E3779B97F4A7C15 % (1 << 96)))) for i in range(len(_TENANTS) * _LOCATIONS_PER_TENANT)]
+_LOCATIONS = [_derived_uuid(_NS_LOCATION, i) for i in range(len(_TENANTS) * _LOCATIONS_PER_TENANT)]
 _TENANT_IDX = {t: i for i, t in enumerate(_TENANTS)}
 
 
@@ -104,6 +125,7 @@ _LAST_NAMES       = ["Smith", "Johnson", "Williams", "Brown", "Jones", "Garcia"]
 
 _TS_MIN_MS = 1_609_459_200_000  # 2021-01-01T00:00:00Z in ms
 _TS_MAX_MS = 1_796_083_200_000  # 2026-12-01T00:00:00Z in ms
+_TS_SPREAD = 2_654_435_761  # 2^32 / golden ratio: scatters consecutive k across the range
 # Range spans 2021 to 2026-12. Two views need both ends of it:
 #   - inactive_patients (00045): activity older than now() minus 36 months (about Dec 2023)
 #     makes a patient inactive, so events must predate that.
@@ -116,12 +138,12 @@ def rand_ts() -> int:
 
 
 def rand_ts_after(t: int) -> int:
-    ceiling = min(t + 86_400_000, _TS_MAX_MS)
+    ceiling = min(t + DAY_MS, _TS_MAX_MS)
     return random.randint(t, max(t, ceiling))
 
 
 def _ms_to_iso(ms: int) -> str:
-    dt = datetime.datetime.utcfromtimestamp(ms / 1000)
+    dt = datetime.datetime.fromtimestamp(ms / 1000, tz=datetime.timezone.utc)
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -154,10 +176,6 @@ def set_entity_pool(n: int) -> None:
     _entity_pool = max(1, min(int(n), len(_PATIENTS)))
 
 
-def _mix(ns: int, k: int) -> str:
-    return str(uuid.UUID(int=(ns << 96) | (k * 0x9E3779B97F4A7C15 % (1 << 96))))
-
-
 def _pick_entity() -> int:
     return random.randrange(_entity_pool)
 
@@ -171,7 +189,7 @@ def _patient_of(k: int) -> str:
 
 
 def _workflow_of(k: int) -> str:
-    return _mix(1, k)
+    return _derived_uuid(_NS_WORKFLOW, k)
 
 
 def _user_of(k: int) -> str:
@@ -179,17 +197,18 @@ def _user_of(k: int) -> str:
 
 
 def _authenticator_of(k: int) -> str:
-    return _mix(2, k)
+    return _derived_uuid(_NS_AUTHENTICATOR, k)
 
 
 def _catalog_of(k: int, j: int) -> str:
-    return _mix(3, k * 2 + j)
+    return _derived_uuid(_NS_CATALOG, k * 2 + j)
 
 
 def _base_ts(k: int) -> int:
-    """Deterministic point in the range, leaving a week of headroom at the end."""
-    span = _TS_MAX_MS - _TS_MIN_MS - 7 * 86_400_000
-    return _TS_MIN_MS + (k * 2_654_435_761) % span
+    """A point in the range that depends only on k, leaving a week of headroom at the end
+    so events placed after it still fall inside the range."""
+    span = _TS_MAX_MS - _TS_MIN_MS - 7 * DAY_MS
+    return _TS_MIN_MS + (k * _TS_SPREAD) % span
 
 
 def _near(k: int, max_offset_ms: int = 3_600_000) -> int:
@@ -197,14 +216,14 @@ def _near(k: int, max_offset_ms: int = 3_600_000) -> int:
     return min(_base_ts(k) + random.randint(0, max_offset_ms), _TS_MAX_MS)
 
 
-def _after_or_before(k: int) -> int:
-    """A deletion time for entity k: 10% fall before the base time (a deletion that precedes
-    its enrollment, which 00050 counts like Snowflake V1.155), the rest 1 to 400 days after."""
-    day = 86_400_000
+def _deletion_ts(k: int) -> int:
+    """A deletion time for entity k: 10% fall 1 to 30 days before its base time (a deletion
+    that precedes its enrollment, which 00050 keeps, as Snowflake V1.155 did); the rest fall
+    1 to 400 days after."""
     if random.random() < 0.10:
-        t = _base_ts(k) - random.randint(1, 30) * day
+        t = _base_ts(k) - random.randint(1, 30) * DAY_MS
     else:
-        t = _base_ts(k) + random.randint(1, 400) * day
+        t = _base_ts(k) + random.randint(1, 400) * DAY_MS
     return max(_TS_MIN_MS, min(t, _TS_MAX_MS))
 
 
@@ -221,31 +240,40 @@ def _location_of(tenant_id: str) -> str:
 # SQL formatters
 # ---------------------------------------------------------------------------
 
+# Python value -> SQL literal. ch_str always quotes. The sql_* functions turn None into NULL.
+
 def ch_str(s: str) -> str:
+    """Quote a string for ClickHouse, doubling any single quotes."""
     return "'" + s.replace("'", "''") + "'"
 
 
-def _s(v):
+def sql_str(v):
+    """str(v) quoted, or NULL for None."""
     return "NULL" if v is None else ch_str(str(v))
 
 
-def _i(v):
+def sql_int(v):
+    """v as an integer, or NULL for None."""
     return "NULL" if v is None else str(int(v))
 
 
-def _f(v):
+def sql_float(v):
+    """v with 4 decimal places, or NULL for None."""
     return "NULL" if v is None else f"{v:.4f}"
 
 
-def _b(v):
+def sql_bool(v):
+    """1 or 0, or NULL for None."""
     return "NULL" if v is None else ("1" if v else "0")
 
 
 def _arr_s(vals):
+    """Array(String)."""
     return "[" + ", ".join(ch_str(v) for v in vals) + "]"
 
 
 def _arr_id_tuples(pairs):
+    """Array(Tuple(tag String, value String)) from (tag, value) pairs."""
     if not pairs:
         return "[]"
     return "[" + ", ".join(f"({ch_str(t)}, {ch_str(v)})" for t, v in pairs) + "]"
@@ -257,7 +285,7 @@ def _arr_act_matches(matches):
         return "[]"
     items = []
     for pid, ids, score in matches:
-        items.append(f"({ch_str(pid)}, {_arr_id_tuples(ids)}, {_f(score)})")
+        items.append(f"({ch_str(pid)}, {_arr_id_tuples(ids)}, {sql_float(score)})")
     return "[" + ", ".join(items) + "]"
 
 
@@ -265,10 +293,11 @@ def _arr_bio_matches(matches):
     """Array(Tuple(userId String, authenticatorId String, catalogId String, matchingScore Float32))"""
     if not matches:
         return "[]"
-    return "[" + ", ".join(f"({ch_str(u)}, {ch_str(a)}, {ch_str(c)}, {_f(s)})" for u, a, c, s in matches) + "]"
+    return "[" + ", ".join(f"({ch_str(u)}, {ch_str(a)}, {ch_str(c)}, {sql_float(s)})" for u, a, c, s in matches) + "]"
 
 
 def _map_ss(d):
+    """Map(String, String)."""
     if not d:
         return "{}"
     items = ", ".join(f"{ch_str(k)}: {ch_str(v)}" for k, v in d.items())
@@ -299,6 +328,11 @@ def _metadata_vals(tenant_id, event_name, action_type, service, occurred_at, wor
         ch_str(_rand_uuid() if workflow_id is None else workflow_id),
         ch_str(service),
     ]
+
+
+def _match_score():
+    """Confidence of a face or identifier match: 0.6 to 1.0."""
+    return round(random.uniform(0.6, 1.0), 4)
 
 
 def _rand_identifiers(n=None):
@@ -333,6 +367,7 @@ def _analysis_result_cols(prefix):
 
 
 def _analysis_result_vals():
+    """Values for the 24 columns of _analysis_result_cols(), in the same order."""
     # betavariate(4, 1.5) skews toward 1.0, matching production where most
     # captured frames have high quality; scaled to [0.5, 1.0] floor.
     quality       = round(0.5 + 0.5 * random.betavariate(4, 1.5), 4)
@@ -344,9 +379,9 @@ def _analysis_result_vals():
     realness_prob = round(random.betavariate(8, 2), 4)
     realness_thr  = round(random.uniform(0.5, 0.9), 4)
     vals = [
-        _f(quality), _f(threshold), _map_ss({}),
-        _f(liveness_prob), _f(liveness_thr),
-        _f(realness_prob), _f(realness_thr),
+        sql_float(quality), sql_float(threshold), _map_ss({}),
+        sql_float(liveness_prob), sql_float(liveness_thr),
+        sql_float(realness_prob), sql_float(realness_thr),
     ]
     # deviceInfo
     vals += [
@@ -358,18 +393,18 @@ def _analysis_result_vals():
     ]
     # livenessValidness
     vals += [
-        _f(round(random.uniform(0.0, 1.0), 4)),   # brightness
-        _f(round(random.uniform(0.0, 0.3), 4)),   # brightPixelPct
-        _f(round(random.uniform(0.0, 0.3), 4)),   # darkPixelPct
-        _f(round(random.uniform(100, 400), 2)),    # faceWidth
-        _f(round(random.uniform(100, 400), 2)),    # faceHeight
-        _f(round(random.betavariate(4, 1.5), 4)), # sharpness — skewed high
-        _f(round(random.uniform(-10, 10), 4)),     # frontality (rotation angle)
-        _b(random.random() > 0.1),
+        sql_float(round(random.uniform(0.0, 1.0), 4)),   # brightness
+        sql_float(round(random.uniform(0.0, 0.3), 4)),   # brightPixelPct
+        sql_float(round(random.uniform(0.0, 0.3), 4)),   # darkPixelPct
+        sql_float(round(random.uniform(100, 400), 2)),    # faceWidth
+        sql_float(round(random.uniform(100, 400), 2)),    # faceHeight
+        sql_float(round(random.betavariate(4, 1.5), 4)), # sharpness — skewed high
+        sql_float(round(random.uniform(-10, 10), 4)),     # frontality (rotation angle)
+        sql_bool(random.random() > 0.1),
         _arr_s([]),
-        _f(round(random.betavariate(5, 1.5), 4)), # acceptability — skewed high
-        _f(round(random.uniform(0.0, 0.1), 4)),   # maskProbability — usually low
-        _f(round(random.uniform(-5.0, 5.0), 4)),  # faceRollAngle
+        sql_float(round(random.betavariate(5, 1.5), 4)), # acceptability — skewed high
+        sql_float(round(random.uniform(0.0, 0.1), 4)),   # maskProbability — usually low
+        sql_float(round(random.uniform(-5.0, 5.0), 4)),  # faceRollAngle
     ]
     return vals
 
@@ -453,103 +488,137 @@ _PAT_AUDIT_COL_MAP = {
 }
 
 
+_PAT_AUDIT_SERVICE = "patient-audit-service"
+
+
+def _audit_metadata(event_type, tenant, ts, workflow_id=None):
+    return _metadata_vals(tenant, event_type, event_type, _PAT_AUDIT_SERVICE, ts, workflow_id)
+
+
+# One builder per event type. Each takes the entity index k and returns the event's values in
+# the order of its _PAT_AUDIT_*_COLS tuple.
+
+def _patient_creation_vals(k):
+    tenant = _tenant_of(k)
+    # Shares (tenant, workflow) with the PreEnrollIdentification of the same k.
+    ts = _near(k)
+    metadata = _audit_metadata("PatientCreation", tenant, ts, _maybe_empty_workflow(_workflow_of(k)))
+    return metadata + [
+        sql_str(_patient_of(k)),
+        sql_str(random.choice(["White", "Black", "Asian", "Other", None])),
+        sql_str(_rand_date()),
+        sql_str(random.choice(_SEXES)),
+        sql_str(random.choice(_USERS)),
+        sql_str(_ms_to_iso(ts)),
+        sql_int(rand_ts_after(ts)),
+        _arr_id_tuples(_rand_identifiers()),
+        sql_str(_rand_uuid()),
+        sql_str(random.choice(_ASSURANCE_LEVELS)),
+        sql_str(random.choice(_PATIENT_SOURCES)),
+        sql_str(_location_of(tenant)),
+    ]
+
+
+def _patient_search_vals(k):
+    tenant = _tenant_of(k)
+    ts = _near(k, MONTH_MS)
+    metadata = _audit_metadata("PatientSearch", tenant, ts)
+    searched_ids = [random.choice(_PATIENTS) for _ in range(random.randint(0, 5))]
+    return metadata + [
+        _arr_s(searched_ids),
+        sql_str(random.choice(_USERS)),
+        sql_str(_ms_to_iso(ts)),
+        sql_int(rand_ts_after(ts)),
+        sql_str(_location_of(tenant)),
+    ]
+
+
+def _patient_read_vals(k):
+    tenant = _tenant_of(k)
+    ts = _near(k, MONTH_MS)
+    metadata = _audit_metadata("PatientRead", tenant, ts)
+    return metadata + [
+        sql_str(_patient_of(k)),
+        sql_str(random.choice(_USERS)),
+        sql_str(_ms_to_iso(ts)),
+        sql_int(rand_ts_after(ts)),
+        _arr_id_tuples(_rand_identifiers()),
+        sql_str(_location_of(tenant)),
+    ]
+
+
+def _patient_deletion_vals(k):
+    tenant = _tenant_of(k)
+    # Same (tenant, patient) as the creation of k, so audit_extract can restore the
+    # original enrollment source; usually after it, occasionally before.
+    ts = _deletion_ts(k)
+    metadata = _audit_metadata("PatientDeletion", tenant, ts)
+    deleted_by = "Data retention policy" if random.random() < 0.10 else random.choice(_USERS)
+    return metadata + [
+        sql_str(_patient_of(k)),
+        sql_str(deleted_by),
+        sql_str(_ms_to_iso(ts)),
+        sql_int(rand_ts_after(ts)),
+        _arr_id_tuples(_rand_identifiers()),
+        sql_str(_location_of(tenant)),
+    ]
+
+
+def _consent_saved_vals(k):
+    tenant = _tenant_of(k)
+    ts = _near(k)
+    metadata = _audit_metadata("ConsentSaved", tenant, ts)
+    return metadata + [
+        sql_str(_rand_uuid()),
+        sql_str(random.choice(_FIRST_NAMES)),
+        sql_str(random.choice(_LAST_NAMES)),
+        sql_str(f"{random.choice(_FIRST_NAMES).lower()}@example.com"),
+        sql_bool(True),
+        sql_bool(random.random() > 0.1),
+        sql_str(f"v{random.randint(1, 5)}.{random.randint(0, 9)}"),
+        sql_str(random.choice(_USERS)),
+        sql_str(_ms_to_iso(ts)),
+        sql_int(rand_ts_after(ts)),
+        sql_str(_location_of(tenant)),
+    ]
+
+
+def _patient_update_vals(k):
+    tenant = _tenant_of(k)
+    ts = _near(k, MONTH_MS)
+    demographic_type = random.choices(_UPDATE_DEMOGRAPHIC_TYPES, weights=_UPDATE_DEMOGRAPHIC_WEIGHTS, k=1)[0]
+    # A ReEnrollment update shares (tenant, workflow) with the face Enrollment of k (arm 7).
+    # Any other update gets a fresh random workflow.
+    workflow_id = _workflow_of(k) if demographic_type == "ReEnrollment" else None
+    metadata = _audit_metadata("PatientUpdate", tenant, ts, workflow_id)
+    return metadata + [
+        sql_str(_patient_of(k)),
+        sql_str(demographic_type),
+        sql_str(_rand_uuid()[:12]),   # oldValue
+        sql_str(_rand_uuid()[:12]),   # newValue
+        sql_bool(random.random() > 0.5),
+        _arr_id_tuples(_rand_identifiers()),
+        sql_int(rand_ts_after(ts)),
+        sql_str(random.choice(_USERS)),
+        sql_str(_location_of(tenant)),
+    ]
+
+
+_PAT_AUDIT_BUILDERS = {
+    "PatientCreation": _patient_creation_vals,
+    "PatientSearch":   _patient_search_vals,
+    "PatientRead":     _patient_read_vals,
+    "PatientDeletion": _patient_deletion_vals,
+    "ConsentSaved":    _consent_saved_vals,
+    "PatientUpdate":   _patient_update_vals,
+}
+
+
 def _gen_patient_audit_row():
     event_type = random.choices(_PAT_AUDIT_TYPES, cum_weights=_PAT_AUDIT_CUM_WEIGHTS, k=1)[0]
-    k          = _pick_entity()
-    tenant     = _tenant_of(k)
-    patient    = _patient_of(k)
-
-    if event_type == "PatientCreation":
-        # Shares (tenant, workflow) with the PreEnrollIdentification of the same k.
-        ts = _near(k)
-        m  = _metadata_vals(tenant, event_type, event_type, "patient-audit-service", ts,
-                            _maybe_empty_workflow(_workflow_of(k)))
-        vals = m + [
-            _s(patient),
-            _s(random.choice(["White", "Black", "Asian", "Other", None])),
-            _s(_rand_date()),
-            _s(random.choice(_SEXES)),
-            _s(random.choice(_USERS)),
-            _s(_ms_to_iso(ts)),
-            _i(rand_ts_after(ts)),
-            _arr_id_tuples(_rand_identifiers()),
-            _s(_rand_uuid()),
-            _s(random.choice(_ASSURANCE_LEVELS)),
-            _s(random.choice(_PATIENT_SOURCES)),
-            _s(_location_of(tenant)),
-        ]
-    elif event_type == "PatientSearch":
-        ts  = _near(k, 30 * 86_400_000)
-        m   = _metadata_vals(tenant, event_type, event_type, "patient-audit-service", ts)
-        ids = [random.choice(_PATIENTS) for _ in range(random.randint(0, 5))]
-        vals = m + [
-            _arr_s(ids),
-            _s(random.choice(_USERS)),
-            _s(_ms_to_iso(ts)),
-            _i(rand_ts_after(ts)),
-            _s(_location_of(tenant)),
-        ]
-    elif event_type == "PatientRead":
-        ts = _near(k, 30 * 86_400_000)
-        m  = _metadata_vals(tenant, event_type, event_type, "patient-audit-service", ts)
-        vals = m + [
-            _s(patient),
-            _s(random.choice(_USERS)),
-            _s(_ms_to_iso(ts)),
-            _i(rand_ts_after(ts)),
-            _arr_id_tuples(_rand_identifiers()),
-            _s(_location_of(tenant)),
-        ]
-    elif event_type == "PatientDeletion":
-        # Same (tenant, patient) as the creation of k, so audit_extract can restore the
-        # original enrollment source; usually after it, occasionally before.
-        ts = _after_or_before(k)
-        m  = _metadata_vals(tenant, event_type, event_type, "patient-audit-service", ts)
-        deleted_by = "Data retention policy" if random.random() < 0.10 else random.choice(_USERS)
-        vals = m + [
-            _s(patient),
-            _s(deleted_by),
-            _s(_ms_to_iso(ts)),
-            _i(rand_ts_after(ts)),
-            _arr_id_tuples(_rand_identifiers()),
-            _s(_location_of(tenant)),
-        ]
-    elif event_type == "ConsentSaved":
-        ts = _near(k)
-        m  = _metadata_vals(tenant, event_type, event_type, "patient-audit-service", ts)
-        vals = m + [
-            _s(_rand_uuid()),
-            _s(random.choice(_FIRST_NAMES)),
-            _s(random.choice(_LAST_NAMES)),
-            _s(f"{random.choice(_FIRST_NAMES).lower()}@example.com"),
-            _b(True),
-            _b(random.random() > 0.1),
-            _s(f"v{random.randint(1, 5)}.{random.randint(0, 9)}"),
-            _s(random.choice(_USERS)),
-            _s(_ms_to_iso(ts)),
-            _i(rand_ts_after(ts)),
-            _s(_location_of(tenant)),
-        ]
-    else:  # PatientUpdate
-        ts        = _near(k, 30 * 86_400_000)
-        demo_type = random.choices(_UPDATE_DEMOGRAPHIC_TYPES, weights=_UPDATE_DEMOGRAPHIC_WEIGHTS, k=1)[0]
-        # A ReEnrollment update shares (tenant, workflow) with the face Enrollment of k (arm 7).
-        workflow  = _workflow_of(k) if demo_type == "ReEnrollment" else None
-        m = _metadata_vals(tenant, event_type, event_type, "patient-audit-service", ts, workflow)
-        vals = m + [
-            _s(patient),
-            _s(demo_type),
-            _s(_rand_uuid()[:12]),
-            _s(_rand_uuid()[:12]),
-            _b(random.random() > 0.5),
-            _arr_id_tuples(_rand_identifiers()),
-            _i(rand_ts_after(ts)),
-            _s(random.choice(_USERS)),
-            _s(_location_of(tenant)),
-        ]
-
-    cols = _PAT_AUDIT_COL_MAP[event_type]
-    return event_type, cols, "(" + ", ".join(vals) + ")"
+    k = _pick_entity()
+    vals = _PAT_AUDIT_BUILDERS[event_type](k)
+    return event_type, _PAT_AUDIT_COL_MAP[event_type], "(" + ", ".join(vals) + ")"
 
 
 # ---------------------------------------------------------------------------
@@ -646,6 +715,33 @@ _ACT_COL_MAP = {
 }
 
 
+_ACTIVITY_SERVICE = "activity-service"
+
+
+def _activity_metadata(event_type, tenant, ts, workflow_id=None):
+    return _metadata_vals(tenant, event_type, event_type, _ACTIVITY_SERVICE, ts, workflow_id)
+
+
+def _random_or_empty_workflow():
+    """A fresh workflow id, or '' for the few events the source leaves without one."""
+    return _maybe_empty_workflow(_rand_uuid())
+
+
+def _match_vals(matched, patient_id=None):
+    """The three match_* values: patient id, identifiers and score. An unmatched event gets
+    '', no identifiers and a score of 0. A matched one gets patient_id, or a random patient
+    when none is given."""
+    if not matched:
+        return [sql_str(""), _arr_id_tuples([]), sql_float(0.0)]
+    if patient_id is None:
+        patient_id = random.choice(_PATIENTS)
+    return [sql_str(patient_id), _arr_id_tuples(_rand_identifiers(1)), sql_float(_match_score())]
+
+
+def _rand_identifier_pair():
+    return random.choice(_IDENTIFIER_TAGS), _rand_uuid()[:8]
+
+
 def _act_matches(k, n_max=3):
     """Matches for entity k: the patient of k first (so identification activity attaches to a
     patient of this tenant), then random others."""
@@ -653,128 +749,144 @@ def _act_matches(k, n_max=3):
     out = []
     for i in range(n):
         pid = _patient_of(k) if i == 0 else random.choice(_PATIENTS)
-        out.append((pid, _rand_identifiers(1), round(random.uniform(0.6, 1.0), 4)))
+        out.append((pid, _rand_identifiers(1), _match_score()))
     return out
+
+
+# One builder per event type. Each takes the entity index k and returns the event's values in
+# the order of its _ACT_*_COLS tuple.
+
+def _pre_enroll_identification_vals(k):
+    tenant = _tenant_of(k)
+    # Shares (tenant, workflow) with the PatientCreation of k. About a quarter find a
+    # match (SuccessWithDuplicateFound / DuplicateFound); the rest have none ('').
+    ts = _near(k)
+    metadata = _activity_metadata("PreEnrollIdentification", tenant, ts,
+                                  _maybe_empty_workflow(_workflow_of(k)))
+    id_tag, id_value = _rand_identifier_pair()
+    has_match = random.random() < 0.25
+    return metadata + [
+        sql_str(_rand_date()),
+        sql_str(random.choice(_USERS)),
+        sql_str(_ms_to_iso(ts)),
+        sql_int(rand_ts_after(ts)),
+        sql_str(random.choice(_PATIENT_SOURCES)),
+        sql_str(_location_of(tenant)),
+        sql_str(id_tag),
+        sql_str(id_value),
+    ] + _match_vals(has_match)
+
+
+def _identification_vals(k):
+    tenant = _tenant_of(k)
+    ts = _near(k, MONTH_MS)
+    metadata = _activity_metadata("Identification", tenant, ts, _random_or_empty_workflow())
+    matches = _act_matches(k)
+    return metadata + [
+        _arr_act_matches(matches),
+        sql_str(random.choice(_USERS)),
+        sql_str(_ms_to_iso(ts)),
+        sql_str(_rand_date()),
+        sql_int(rand_ts_after(ts)),
+        sql_str(random.choice(_PATIENT_SOURCES)),
+        sql_str(_location_of(tenant)),
+    ]
+
+
+def _verification_vals(k):
+    tenant = _tenant_of(k)
+    patient = _patient_of(k)
+    ts = _near(k, MONTH_MS)
+    metadata = _activity_metadata("Verification", tenant, ts, _random_or_empty_workflow())
+    id_tag, id_value = _rand_identifier_pair()
+    matched = random.random() < 0.85
+    return metadata + [
+        sql_str(patient),
+        sql_str(random.choice(_USERS)),
+        sql_str(_ms_to_iso(ts)),
+        sql_int(rand_ts_after(ts)),
+        sql_str(random.choice(_PATIENT_SOURCES)),
+        sql_str(_location_of(tenant)),
+        sql_str(id_tag),
+        sql_str(id_value),
+    ] + _match_vals(matched, patient)
+
+
+def _demographic_identification_vals(k):
+    tenant = _tenant_of(k)
+    ts = _near(k, MONTH_MS)
+    metadata = _activity_metadata("DemographicIdentification", tenant, ts, _random_or_empty_workflow())
+    demographic_types = random.sample(_DEMOGRAPHIC_TYPES, random.randint(1, 3))
+    matched = random.random() < 0.8
+    return metadata + [
+        _arr_s(demographic_types),
+        sql_str(random.choice(_USERS)),
+        sql_str(_ms_to_iso(ts)),
+        sql_int(rand_ts_after(ts)),
+        sql_str(random.choice(_PATIENT_SOURCES)),
+        sql_str(_location_of(tenant)),
+    ] + _match_vals(matched, _patient_of(k))
+
+
+def _pre_demographics_update_verification_vals(k):
+    tenant = _tenant_of(k)
+    patient = _patient_of(k)
+    ts = _near(k, MONTH_MS)
+    metadata = _activity_metadata("PreDemographicsUpdateVerification", tenant, ts)
+    id_tag, id_value = _rand_identifier_pair()
+    return metadata + [
+        sql_str(patient),
+        sql_str(random.choice(_USERS)),
+        sql_str(_ms_to_iso(ts)),
+        sql_int(rand_ts_after(ts)),
+        sql_str(random.choice(_PATIENT_SOURCES)),
+        sql_str(id_tag),
+        sql_str(id_value),
+    ] + _match_vals(True, patient)
+
+
+def _emergency_search_vals(k):
+    tenant = _tenant_of(k)
+    ts = _near(k, MONTH_MS)
+    metadata = _activity_metadata("EmergencySearch", tenant, ts, _random_or_empty_workflow())
+    matches = _act_matches(k)
+    return metadata + [
+        _arr_act_matches(matches),
+        sql_str(random.choice(_USERS)),
+        sql_str(_ms_to_iso(ts)),
+        sql_int(rand_ts_after(ts)),
+        sql_str(random.choice(_PATIENT_SOURCES)),
+        sql_str(_location_of(tenant)),
+    ]
+
+
+def _workflow_started_vals(k):
+    ts = _near(k)
+    metadata = _activity_metadata("WorkflowStarted", _tenant_of(k), ts)
+    return metadata + [
+        sql_str(random.choice(_WORKFLOWS)),
+        sql_str(random.choice(_USERS)),
+        sql_str(_ms_to_iso(ts)),
+        sql_int(rand_ts_after(ts)),
+    ]
+
+
+_ACT_BUILDERS = {
+    "PreEnrollIdentification":           _pre_enroll_identification_vals,
+    "Verification":                      _verification_vals,
+    "Identification":                    _identification_vals,
+    "DemographicIdentification":         _demographic_identification_vals,
+    "PreDemographicsUpdateVerification": _pre_demographics_update_verification_vals,
+    "EmergencySearch":                   _emergency_search_vals,
+    "WorkflowStarted":                   _workflow_started_vals,
+}
 
 
 def _gen_activity_row():
     event_type = random.choices(_ACTIVITY_TYPES, cum_weights=_ACTIVITY_CUM_WEIGHTS, k=1)[0]
-    k          = _pick_entity()
-    tenant     = _tenant_of(k)
-    patient    = _patient_of(k)
-
-    if event_type == "PreEnrollIdentification":
-        # Shares (tenant, workflow) with the PatientCreation of k. About a quarter find a
-        # match (SuccessWithDuplicateFound / DuplicateFound); the rest have none ('').
-        ts             = _near(k)
-        m              = _metadata_vals(tenant, event_type, event_type, "activity-service", ts,
-                                        _maybe_empty_workflow(_workflow_of(k)))
-        id_tag, id_val = random.choice(_IDENTIFIER_TAGS), _rand_uuid()[:8]
-        has_match      = random.random() < 0.25
-        vals = m + [
-            _s(_rand_date()),
-            _s(random.choice(_USERS)),
-            _s(_ms_to_iso(ts)),
-            _i(rand_ts_after(ts)),
-            _s(random.choice(_PATIENT_SOURCES)),
-            _s(_location_of(tenant)),
-            _s(id_tag),
-            _s(id_val),
-            _s(random.choice(_PATIENTS) if has_match else ""),
-            _arr_id_tuples(_rand_identifiers(1) if has_match else []),
-            _f(round(random.uniform(0.6, 1.0), 4) if has_match else 0.0),
-        ]
-    elif event_type == "Identification":
-        ts      = _near(k, 30 * 86_400_000)
-        m       = _metadata_vals(tenant, event_type, event_type, "activity-service", ts,
-                                 _maybe_empty_workflow(_rand_uuid()))
-        matches = _act_matches(k)
-        vals = m + [
-            _arr_act_matches(matches),
-            _s(random.choice(_USERS)),
-            _s(_ms_to_iso(ts)),
-            _s(_rand_date()),
-            _i(rand_ts_after(ts)),
-            _s(random.choice(_PATIENT_SOURCES)),
-            _s(_location_of(tenant)),
-        ]
-    elif event_type == "Verification":
-        ts             = _near(k, 30 * 86_400_000)
-        m              = _metadata_vals(tenant, event_type, event_type, "activity-service", ts,
-                                        _maybe_empty_workflow(_rand_uuid()))
-        id_tag, id_val = random.choice(_IDENTIFIER_TAGS), _rand_uuid()[:8]
-        matched        = random.random() < 0.85
-        vals = m + [
-            _s(patient),
-            _s(random.choice(_USERS)),
-            _s(_ms_to_iso(ts)),
-            _i(rand_ts_after(ts)),
-            _s(random.choice(_PATIENT_SOURCES)),
-            _s(_location_of(tenant)),
-            _s(id_tag),
-            _s(id_val),
-            _s(patient if matched else ""),
-            _arr_id_tuples(_rand_identifiers(1) if matched else []),
-            _f(round(random.uniform(0.6, 1.0), 4) if matched else 0.0),
-        ]
-    elif event_type == "DemographicIdentification":
-        ts         = _near(k, 30 * 86_400_000)
-        m          = _metadata_vals(tenant, event_type, event_type, "activity-service", ts,
-                                    _maybe_empty_workflow(_rand_uuid()))
-        demo_types = random.sample(_DEMOGRAPHIC_TYPES, random.randint(1, 3))
-        matched    = random.random() < 0.8
-        vals = m + [
-            _arr_s(demo_types),
-            _s(random.choice(_USERS)),
-            _s(_ms_to_iso(ts)),
-            _i(rand_ts_after(ts)),
-            _s(random.choice(_PATIENT_SOURCES)),
-            _s(_location_of(tenant)),
-            _s(patient if matched else ""),
-            _arr_id_tuples(_rand_identifiers(1) if matched else []),
-            _f(round(random.uniform(0.6, 1.0), 4) if matched else 0.0),
-        ]
-    elif event_type == "PreDemographicsUpdateVerification":
-        ts             = _near(k, 30 * 86_400_000)
-        m              = _metadata_vals(tenant, event_type, event_type, "activity-service", ts)
-        id_tag, id_val = random.choice(_IDENTIFIER_TAGS), _rand_uuid()[:8]
-        vals = m + [
-            _s(patient),
-            _s(random.choice(_USERS)),
-            _s(_ms_to_iso(ts)),
-            _i(rand_ts_after(ts)),
-            _s(random.choice(_PATIENT_SOURCES)),
-            _s(id_tag),
-            _s(id_val),
-            _s(patient),
-            _arr_id_tuples(_rand_identifiers(1)),
-            _f(round(random.uniform(0.6, 1.0), 4)),
-        ]
-    elif event_type == "EmergencySearch":
-        ts      = _near(k, 30 * 86_400_000)
-        m       = _metadata_vals(tenant, event_type, event_type, "activity-service", ts,
-                                 _maybe_empty_workflow(_rand_uuid()))
-        matches = _act_matches(k)
-        vals = m + [
-            _arr_act_matches(matches),
-            _s(random.choice(_USERS)),
-            _s(_ms_to_iso(ts)),
-            _i(rand_ts_after(ts)),
-            _s(random.choice(_PATIENT_SOURCES)),
-            _s(_location_of(tenant)),
-        ]
-    else:  # WorkflowStarted
-        ts = _near(k)
-        m  = _metadata_vals(tenant, event_type, event_type, "activity-service", ts)
-        vals = m + [
-            _s(random.choice(_WORKFLOWS)),
-            _s(random.choice(_USERS)),
-            _s(_ms_to_iso(ts)),
-            _i(rand_ts_after(ts)),
-        ]
-
-    cols = _ACT_COL_MAP[event_type]
-    return event_type, cols, "(" + ", ".join(vals) + ")"
+    k = _pick_entity()
+    vals = _ACT_BUILDERS[event_type](k)
+    return event_type, _ACT_COL_MAP[event_type], "(" + ", ".join(vals) + ")"
 
 
 # ---------------------------------------------------------------------------
@@ -793,20 +905,20 @@ _DATA_IMPORT_COLS = _METADATA_COLS + (
 
 
 def _gen_data_import_row():
-    k      = _pick_entity()
-    tenant = _tenant_of(k)
-    ts     = _near(k, 30 * 86_400_000)
-    m      = _metadata_vals(tenant, "DataImportProcessingResult", "DataImportProcessingResult", "data-import-service", ts)
+    k = _pick_entity()
+    ts = _near(k, MONTH_MS)
+    metadata = _metadata_vals(_tenant_of(k), "DataImportProcessingResult", "DataImportProcessingResult",
+                              "data-import-service", ts)
     result = random.choice(_IMPORT_RESULTS)
     detail = "Duplicate patient record detected" if result == "DUPLICATE" else ""
-    vals   = m + [
-        _s(_rand_uuid()),
-        _s(_patient_of(k)),
+    vals = metadata + [
+        sql_str(_rand_uuid()),                                      # fhirResourceId
+        sql_str(_patient_of(k)),
         _arr_id_tuples(_rand_identifiers(random.randint(1, 4))),
-        _s(result),
-        _s(detail),
-        _s(_rand_uuid()),
-        _i(rand_ts_after(ts)),
+        sql_str(result),
+        sql_str(detail),
+        sql_str(_rand_uuid()),                                      # import_job_id
+        sql_int(rand_ts_after(ts)),
     ]
     return "DataImportProcessingResult", _DATA_IMPORT_COLS, "(" + ", ".join(vals) + ")"
 
@@ -869,81 +981,111 @@ _FB_COL_MAP = {
 
 def _device_vals():
     return [
-        _s(_rand_uuid()[:16]),
-        _s(random.choice(_DEVICE_NAMES)),
+        sql_str(_rand_uuid()[:16]),
+        sql_str(random.choice(_DEVICE_NAMES)),
         str(random.choice([15, 24, 30])),
         str(random.randint(480, 1080)),
         str(random.randint(640, 1920)),
     ]
 
 
+def _capture_vals():
+    """The deviceInfo and analysisResult columns that follow the event-specific ones."""
+    return _device_vals() + _analysis_result_vals()
+
+
+_FACE_BIO_SERVICE = "face-biometric-service"
+
+
+def _face_bio_metadata(event_type, tenant, ts, workflow_id=None):
+    return _metadata_vals(tenant, event_type, event_type, _FACE_BIO_SERVICE, ts, workflow_id)
+
+
+# One builder per event type. Each takes the entity index k and returns the event's values in
+# the order of its _FB_*_COLS tuple.
+
+def _enrollment_vals(k):
+    # (tenant, user, authenticator, catalog) is what 00050 matches deletions on; the
+    # workflow is shared with a ReEnrollment PatientUpdate of the same k (arm 7).
+    ts = _near(k)
+    metadata = _face_bio_metadata("Enrollment", _tenant_of(k), ts, _maybe_empty_workflow(_workflow_of(k)))
+    return metadata + [
+        sql_str(_user_of(k)),
+        sql_str(_authenticator_of(k)),
+        sql_str(_catalog_of(k, random.randint(0, 1))),
+        sql_str(random.choice(_USERS)),
+        sql_str(_ms_to_iso(ts)),
+        sql_int(rand_ts_after(ts)),
+        sql_str(_rand_uuid()),
+        # ActiveTenants (00045) needs source = 'patient'; a minority use another source
+        # so the Registrar mapping of ReEnrollment (arm 7) is exercised too.
+        sql_str("patient" if random.random() < 0.85 else "registrar"),
+    ] + _capture_vals()
+
+
+def _face_identification_vals(k):
+    ts = _near(k, MONTH_MS)
+    metadata = _face_bio_metadata("Identification", _tenant_of(k), ts)
+    matches = [(_rand_uuid(), _rand_uuid(), _rand_uuid(), _match_score())
+               for _ in range(random.randint(0, 3))]
+    return metadata + [
+        _arr_bio_matches(matches),
+        sql_str(random.choice(_USERS)),
+        sql_str(_ms_to_iso(ts)),
+        sql_int(rand_ts_after(ts)),
+    ] + _capture_vals()
+
+
+def _face_verification_vals(k):
+    ts = _near(k, MONTH_MS)
+    metadata = _face_bio_metadata("Verification", _tenant_of(k), ts)
+    return metadata + [
+        sql_str(_user_of(k)),
+        sql_str(random.choice(_USERS)),
+        sql_str(_ms_to_iso(ts)),
+        sql_int(rand_ts_after(ts)),
+        sql_str(_user_of(k)),
+        sql_str(_authenticator_of(k)),
+        sql_str(_catalog_of(k, random.randint(0, 1))),
+        sql_float(_match_score()),
+    ] + _capture_vals()
+
+
+def _face_deletion_vals(k):
+    # Same identifiers as an Enrollment of k. A deletion removes one catalog, so a user
+    # enrolled in two catalogs is only fully deleted once both are deleted (00050).
+    ts = _deletion_ts(k)
+    metadata = _face_bio_metadata("Deletion", _tenant_of(k), ts)
+    return metadata + [
+        sql_str(_user_of(k)),
+        sql_str(_authenticator_of(k)),
+        sql_str(_catalog_of(k, random.randint(0, 1))),
+        sql_str(random.choice(_USERS)),
+        sql_str(_ms_to_iso(ts)),
+        sql_int(rand_ts_after(ts)),
+    ]
+
+
+def _analysis_result_event_vals(k):
+    ts = _near(k, MONTH_MS)
+    metadata = _face_bio_metadata("AnalysisResult", _tenant_of(k), ts)
+    return metadata + _analysis_result_vals()
+
+
+_FB_BUILDERS = {
+    "Enrollment":     _enrollment_vals,
+    "Identification": _face_identification_vals,
+    "Verification":   _face_verification_vals,
+    "Deletion":       _face_deletion_vals,
+    "AnalysisResult": _analysis_result_event_vals,
+}
+
+
 def _gen_face_biometric_row():
     event_type = random.choices(_FACE_BIO_TYPES, cum_weights=_FACE_BIO_CUM_WEIGHTS, k=1)[0]
-    k          = _pick_entity()
-    tenant     = _tenant_of(k)
-
-    if event_type == "Enrollment":
-        # (tenant, user, authenticator, catalog) is what 00050 matches deletions on; the
-        # workflow is shared with a ReEnrollment PatientUpdate of the same k (arm 7).
-        ts = _near(k)
-        m  = _metadata_vals(tenant, event_type, event_type, "face-biometric-service", ts,
-                            _maybe_empty_workflow(_workflow_of(k)))
-        vals = m + [
-            _s(_user_of(k)),
-            _s(_authenticator_of(k)),
-            _s(_catalog_of(k, random.randint(0, 1))),
-            _s(random.choice(_USERS)),
-            _s(_ms_to_iso(ts)),
-            _i(rand_ts_after(ts)),
-            _s(_rand_uuid()),
-            # ActiveTenants (00045) needs source = 'patient'; a minority use another source
-            # so the Registrar mapping of ReEnrollment (arm 7) is exercised too.
-            _s("patient" if random.random() < 0.85 else "registrar"),
-        ] + _device_vals() + _analysis_result_vals()
-    elif event_type == "Identification":
-        ts      = _near(k, 30 * 86_400_000)
-        m       = _metadata_vals(tenant, event_type, event_type, "face-biometric-service", ts)
-        n       = random.randint(0, 3)
-        matches = [(_rand_uuid(), _rand_uuid(), _rand_uuid(), round(random.uniform(0.6, 1.0), 4)) for _ in range(n)]
-        vals = m + [
-            _arr_bio_matches(matches),
-            _s(random.choice(_USERS)),
-            _s(_ms_to_iso(ts)),
-            _i(rand_ts_after(ts)),
-        ] + _device_vals() + _analysis_result_vals()
-    elif event_type == "Verification":
-        ts = _near(k, 30 * 86_400_000)
-        m  = _metadata_vals(tenant, event_type, event_type, "face-biometric-service", ts)
-        vals = m + [
-            _s(_user_of(k)),
-            _s(random.choice(_USERS)),
-            _s(_ms_to_iso(ts)),
-            _i(rand_ts_after(ts)),
-            _s(_user_of(k)),
-            _s(_authenticator_of(k)),
-            _s(_catalog_of(k, random.randint(0, 1))),
-            _f(round(random.uniform(0.6, 1.0), 4)),
-        ] + _device_vals() + _analysis_result_vals()
-    elif event_type == "Deletion":
-        # Same identifiers as an Enrollment of k. A deletion removes one catalog, so a user
-        # enrolled in two catalogs is only fully deleted once both are deleted (00050).
-        ts = _after_or_before(k)
-        m  = _metadata_vals(tenant, event_type, event_type, "face-biometric-service", ts)
-        vals = m + [
-            _s(_user_of(k)),
-            _s(_authenticator_of(k)),
-            _s(_catalog_of(k, random.randint(0, 1))),
-            _s(random.choice(_USERS)),
-            _s(_ms_to_iso(ts)),
-            _i(rand_ts_after(ts)),
-        ]
-    else:  # AnalysisResult
-        ts = _near(k, 30 * 86_400_000)
-        m  = _metadata_vals(tenant, event_type, event_type, "face-biometric-service", ts)
-        vals = m + _analysis_result_vals()
-
-    cols = _FB_COL_MAP[event_type]
-    return event_type, cols, "(" + ", ".join(vals) + ")"
+    k = _pick_entity()
+    vals = _FB_BUILDERS[event_type](k)
+    return event_type, _FB_COL_MAP[event_type], "(" + ", ".join(vals) + ")"
 
 
 # ---------------------------------------------------------------------------
@@ -959,30 +1101,34 @@ _CONFIG_AUDIT_COLS = _METADATA_COLS + (
 )
 
 
-def _gen_config_audit_row():
-    tenant = random.choice(_TENANTS)
-    ts     = rand_ts()
-    m      = _metadata_vals(tenant, "ConfigurationSnapshot", "ConfigurationSnapshot", "configuration-audit-service", ts)
-    action = random.choice(_CONFIG_ACTIONS)
-    name   = random.choice(_CONFIG_NAMES)
+def _config_value(name):
+    """A plausible JSON or numeric value for the configuration named `name`."""
     if name == _SETTINGS_NAME:
         # Snapshots change over time (the view takes the latest per tenant); one in ten
         # carries no retention value, which leaves the tenant on the 36-month default.
         if random.random() < 0.10:
-            value = '{"Settings": {}}'
-        else:
-            months = random.choice(_RETENTION_MONTHS)
-            value  = f'{{"Settings": {{"minimumDataRetentionPeriod": {{"Value": {months}}}}}}}'
-    elif "threshold" in name or "minimum" in name:
-        value = str(round(random.uniform(0.5, 0.99), 4))
-    else:
-        value = str(random.randint(1, 100))
-    vals   = m + [
-        _s(name),
-        _s(value),
-        _s(action),
-        _i(rand_ts_after(ts)),
-        _s(random.choice(_USERS)),
+            return '{"Settings": {}}'
+        months = random.choice(_RETENTION_MONTHS)
+        return f'{{"Settings": {{"minimumDataRetentionPeriod": {{"Value": {months}}}}}}}'
+    if "threshold" in name or "minimum" in name:
+        return str(round(random.uniform(0.5, 0.99), 4))
+    return str(random.randint(1, 100))
+
+
+def _gen_config_audit_row():
+    tenant = random.choice(_TENANTS)
+    ts = rand_ts()
+    metadata = _metadata_vals(tenant, "ConfigurationSnapshot", "ConfigurationSnapshot",
+                              "configuration-audit-service", ts)
+    action = random.choice(_CONFIG_ACTIONS)
+    name = random.choice(_CONFIG_NAMES)
+    value = _config_value(name)
+    vals = metadata + [
+        sql_str(name),
+        sql_str(value),
+        sql_str(action),
+        sql_int(rand_ts_after(ts)),
+        sql_str(random.choice(_USERS)),
     ]
     return "ConfigurationSnapshot", _CONFIG_AUDIT_COLS, "(" + ", ".join(vals) + ")"
 
@@ -1008,32 +1154,39 @@ _PHOTO_COL_MAP = {
 }
 
 
+def _photo_added_vals(metadata, k, ts):
+    return metadata + [
+        sql_str(_patient_of(k)),
+        sql_str(_rand_uuid()),
+        sql_str(random.choice(_USERS)),
+        sql_str(_ms_to_iso(ts)),
+        sql_int(rand_ts_after(ts)),
+    ]
+
+
+def _photo_updated_vals(metadata, k, ts):
+    return metadata + [
+        sql_str(_patient_of(k)),
+        sql_str(random.choice(_USERS)),
+        sql_str(_ms_to_iso(ts)),
+        sql_int(rand_ts_after(ts)),
+        _arr_id_tuples(_rand_identifiers(random.randint(0, 2))),
+    ]
+
+
+_PHOTO_BUILDERS = {
+    "PhotoAdded":   _photo_added_vals,
+    "PhotoUpdated": _photo_updated_vals,
+}
+
+
 def _gen_photo_row():
     event_type = random.choices(_PHOTO_TYPES, cum_weights=_PHOTO_CUM_WEIGHTS, k=1)[0]
-    k          = _pick_entity()
-    tenant     = _tenant_of(k)
-    ts         = _near(k, 30 * 86_400_000)
-    m          = _metadata_vals(tenant, event_type, event_type, "photo-service", ts)
-
-    if event_type == "PhotoAdded":
-        vals = m + [
-            _s(_patient_of(k)),
-            _s(_rand_uuid()),
-            _s(random.choice(_USERS)),
-            _s(_ms_to_iso(ts)),
-            _i(rand_ts_after(ts)),
-        ]
-    else:  # PhotoUpdated
-        vals = m + [
-            _s(_patient_of(k)),
-            _s(random.choice(_USERS)),
-            _s(_ms_to_iso(ts)),
-            _i(rand_ts_after(ts)),
-            _arr_id_tuples(_rand_identifiers(random.randint(0, 2))),
-        ]
-
-    cols = _PHOTO_COL_MAP[event_type]
-    return event_type, cols, "(" + ", ".join(vals) + ")"
+    k = _pick_entity()
+    ts = _near(k, MONTH_MS)
+    metadata = _metadata_vals(_tenant_of(k), event_type, event_type, "photo-service", ts)
+    vals = _PHOTO_BUILDERS[event_type](metadata, k, ts)
+    return event_type, _PHOTO_COL_MAP[event_type], "(" + ", ".join(vals) + ")"
 
 
 # ---------------------------------------------------------------------------
@@ -1054,26 +1207,25 @@ _HL7_COLS = _METADATA_COLS + (
 
 
 def _gen_hl7_row():
-    k         = _pick_entity()
-    tenant    = _tenant_of(k)
-    ts        = _near(k, 30 * 86_400_000)
-    m         = _metadata_vals(tenant, "PhotoUpload", "PhotoUpload", "hl7-outbound-service", ts)
-    ts_upd    = rand_ts_after(ts)
-    errored   = random.random() < 0.05
+    k = _pick_entity()
+    ts = _near(k, MONTH_MS)
+    metadata = _metadata_vals(_tenant_of(k), "PhotoUpload", "PhotoUpload", "hl7-outbound-service", ts)
+    updated_ts = rand_ts_after(ts)
+    errored = random.random() < 0.05
     processed = (not errored) and random.random() > 0.02
     # hl7_outbound_summary (00049) counts a row as unsent when the sent timestamp IS NULL and
     # it is not processed, so an unsent row carries NULL, not 0.
-    hl7_sent  = rand_ts_after(ts_upd) if processed else None
-    vals = m + [
-        _s(_rand_uuid()),
-        _i(random.randrange(0, 10_000_000, 100)),
-        _i(ts),
-        _i(ts_upd),
-        _b(errored),
-        _i(hl7_sent),
-        _s(random.choice(_USERS)),
-        _s(_patient_of(k)),
-        _b(processed),
+    sent_ts = rand_ts_after(updated_ts) if processed else None
+    vals = metadata + [
+        sql_str(_rand_uuid()),                           # outbound_event_id
+        sql_int(random.randrange(0, 10_000_000, 100)),   # offset
+        sql_int(ts),
+        sql_int(updated_ts),
+        sql_bool(errored),
+        sql_int(sent_ts),
+        sql_str(random.choice(_USERS)),
+        sql_str(_patient_of(k)),
+        sql_bool(processed),
     ]
     return "PhotoUpload", _HL7_COLS, "(" + ", ".join(vals) + ")"
 
@@ -1103,21 +1255,22 @@ def _gen_location_row():
     i = _location_seq % len(_LOCATIONS)
     _location_seq += 1
     tenant = _TENANTS[i // _LOCATIONS_PER_TENANT]
-    created = _ms_to_iso(_TS_MIN_MS + (i % 1000) * 86_400_000)   # 2021-01 to 2023-09
-    created = created.replace("T", " ").replace("Z", ".000000000")
+    # One of 1000 consecutive days from 2021-01-01 (to 2023-09), as a DateTime64(9) literal.
+    created_iso = _ms_to_iso(_TS_MIN_MS + (i % 1000) * DAY_MS)
+    created = created_iso.replace("T", " ").replace("Z", ".000000000")
     archived = i % 17 == 0
     modified = i % 5 == 0
     vals = [
-        _s(tenant),
-        _s(_LOCATIONS[i]),
-        _s(f"ext-{i:05d}") if i % 3 else "NULL",
-        _s(f"{random.choice(_LOCATION_NAMES)} {i % _LOCATIONS_PER_TENANT + 1}"),
-        _s(f'{{"timezone": "America/New_York", "floor": {i % 9}}}'),
-        _b(archived),
-        _s("ipa-import"),
-        _s(created),
-        _s("ipa-import") if modified else "NULL",
-        _s(created) if modified else "NULL",
+        sql_str(tenant),
+        sql_str(_LOCATIONS[i]),
+        sql_str(f"ext-{i:05d}") if i % 3 else "NULL",
+        sql_str(f"{random.choice(_LOCATION_NAMES)} {i % _LOCATIONS_PER_TENANT + 1}"),
+        sql_str(f'{{"timezone": "America/New_York", "floor": {i % 9}}}'),
+        sql_bool(archived),
+        sql_str("ipa-import"),
+        sql_str(created),
+        sql_str("ipa-import") if modified else "NULL",
+        sql_str(created) if modified else "NULL",
     ]
     return "Location", _LOCATION_COLS, "(" + ", ".join(vals) + ")"
 
@@ -1142,38 +1295,52 @@ _IDV_FINAL_STATES = ["SUCCEEDED", "FAILED", "EXPIRED"]
 _IDV_FINAL_WEIGHTS = [80.0, 15.0, 5.0]
 _IDV_NOISE_RATE = 0.15      # rows the finished-inquiry predicate must exclude
 _IDV_SANDBOX_RATE = 0.10    # env != 'prod', excluded by entitlements_usage
+_IDV_NO_COMPLETED_AT_RATE = 0.20   # of the remaining rows; the view falls back to occurred_at
 
 
 def _ms_to_dt64(ms: int) -> str:
-    return datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S.") + f"{ms % 1000:03d}"
+    """A DateTime64(3) literal: 'YYYY-MM-DD HH:MM:SS.mmm' in UTC."""
+    dt = datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc)
+    return dt.strftime("%Y-%m-%d %H:%M:%S.") + f"{ms % 1000:03d}"
 
 
 def _gen_idv_row():
-    k        = _pick_entity()
-    tenant   = _tenant_of(k)
-    occurred = _near(k, 30 * 86_400_000)
+    k = _pick_entity()
+    tenant = _tenant_of(k)
+    occurred = _near(k, MONTH_MS)
     template = random.choices(_IDV_TEMPLATES, _IDV_TEMPLATE_WEIGHTS)[0]
-    env      = "sandbox" if random.random() < _IDV_SANDBOX_RATE else "prod"
-    state    = random.choices(_IDV_FINAL_STATES, _IDV_FINAL_WEIGHTS)[0]
+    env = "sandbox" if random.random() < _IDV_SANDBOX_RATE else "prod"
+    state = random.choices(_IDV_FINAL_STATES, _IDV_FINAL_WEIGHTS)[0]
+
+    # A finished inquiry: the completion event, whose name and action type agree.
     event_type, event_name, action_type = "inquiryCompleted", f"inquiry:{state}", state
-    completed, verifications = occurred, random.randint(1, 3)
+    completed_at = occurred
+    verification_count = random.randint(1, 3)
+
     if random.random() < _IDV_NOISE_RATE:
-        # each variant fails one clause of the finished-inquiry predicate
+        # Break one clause of the finished-inquiry predicate, so the view has rows to exclude.
         variant = random.choice(["created", "no_verification", "mismatched_state"])
         if variant == "created":
-            event_type, event_name, action_type, completed = "inquiryCreated", "inquiry:CREATED", "CREATED", None
+            event_type, event_name, action_type = "inquiryCreated", "inquiry:CREATED", "CREATED"
+            completed_at = None
         elif variant == "no_verification":
-            verifications = 0
+            verification_count = 0
         else:
             action_type = "SUCCEEDED" if state != "SUCCEEDED" else "FAILED"
-    elif random.random() < 0.2:
-        completed = None    # the view falls back to occurred_at
+    elif random.random() < _IDV_NO_COMPLETED_AT_RATE:
+        completed_at = None
+
     vals = [
-        _s(event_type), _s(tenant), _s(event_name), _s(action_type),
-        _s(_mix(4, k)), _s(template), _s(env),
-        "NULL" if completed is None else _s(_ms_to_dt64(completed)),
-        _s(_ms_to_dt64(occurred)),
-        _i(verifications),
+        sql_str(event_type),
+        sql_str(tenant),
+        sql_str(event_name),
+        sql_str(action_type),
+        sql_str(_derived_uuid(_NS_INQUIRY, k)),
+        sql_str(template),
+        sql_str(env),
+        "NULL" if completed_at is None else sql_str(_ms_to_dt64(completed_at)),
+        sql_str(_ms_to_dt64(occurred)),
+        sql_int(verification_count),
     ]
     return event_type, _IDV_COLS, "(" + ", ".join(vals) + ")"
 
@@ -1207,9 +1374,10 @@ FIXED_ROWS = {"locations": len(_LOCATIONS)}
 # ---------------------------------------------------------------------------
 
 def _validate_generators():
+    """Check that every generator returns as many values as it has columns."""
     for name, gen_fn in TABLES.items():
         _event_type, cols, row = gen_fn()
-        fields = _split_sql_values(row.strip("()"))
+        fields = _split_sql_values(row[1:-1])
         if len(fields) != len(cols):
             raise AssertionError(
                 f"{name}: generator produces {len(fields)} fields "
@@ -1222,74 +1390,85 @@ def _validate_generators():
 # ---------------------------------------------------------------------------
 
 def _split_sql_values(s: str) -> list:
-    parts    = []
+    """Split a comma-separated list of SQL literals, ignoring commas inside quotes and
+    inside (), [] or {}. A quote inside a string is written as two quotes ('')."""
+    parts = []
+    current = []
     in_quote = False
-    depth    = 0
-    buf      = []
-    i        = 0
+    depth = 0
+    i = 0
     while i < len(s):
         c = s[i]
         if c == "'" and not in_quote:
             in_quote = True
-            buf.append(c)
+            current.append(c)
         elif c == "'" and in_quote:
             if i + 1 < len(s) and s[i + 1] == "'":
-                buf.append("''")
+                current.append("''")      # escaped quote: still inside the string
                 i += 2
                 continue
             in_quote = False
-            buf.append(c)
+            current.append(c)
         elif not in_quote and c in "([{":
             depth += 1
-            buf.append(c)
+            current.append(c)
         elif not in_quote and c in ")]}":
             depth -= 1
-            buf.append(c)
+            current.append(c)
         elif c == "," and not in_quote and depth == 0:
-            parts.append("".join(buf))
-            buf = []
+            parts.append("".join(current))
+            current = []
         else:
-            buf.append(c)
+            current.append(c)
         i += 1
-    if buf:
-        parts.append("".join(buf))
+    if current:
+        parts.append("".join(current))
     return parts
 
 
 # ---------------------------------------------------------------------------
-# Output writer
+# Output writers
 # ---------------------------------------------------------------------------
 
+def _report_progress(written: int, total: int, started_at: float) -> None:
+    elapsed = time.monotonic() - started_at
+    rows_per_sec = written / elapsed if elapsed > 0 else 0
+    print(f"  {written / total * 100:5.1f}%  {written:>9,} / {total:,}  ({rows_per_sec:,.0f} rows/s)", flush=True)
+
+
+def _insert_statement(table_name: str, cols: tuple, rows: list) -> str:
+    database = TABLE_DATABASES.get(table_name, "patient_secure")
+    values = ",\n    ".join(rows)
+    return f"INSERT INTO {database}.{table_name} ({', '.join(cols)}) VALUES\n    {values};\n\n"
+
+
 def write_sql(table_name: str, gen_fn, rows: int, batch_size: int, out_dir: str):
-    path         = os.path.join(out_dir, f"{table_name}.sql")
-    written      = 0
-    t0           = time.monotonic()
+    """Write <out_dir>/<table_name>.sql. Each batch becomes one INSERT per column group, since
+    an INSERT can only name one set of columns. Returns (path, elapsed_seconds)."""
+    path = os.path.join(out_dir, f"{table_name}.sql")
+    written = 0
+    started_at = time.monotonic()
     report_every = max(batch_size, rows // 20)
     try:
         with open(path, "w") as f:
             while written < rows:
-                chunk   = min(batch_size, rows - written)
-                by_cols = {}
-                for _ in range(chunk):
+                batch = min(batch_size, rows - written)
+                rows_by_cols = {}
+                for _ in range(batch):
                     _event_type, cols, row = gen_fn()
-                    by_cols.setdefault(cols, []).append(row)
-                for cols, row_list in by_cols.items():
-                    col_list = ", ".join(cols)
-                    values   = ",\n    ".join(row_list)
-                    f.write(f"INSERT INTO {TABLE_DATABASES.get(table_name, 'patient_secure')}.{table_name} ({col_list}) VALUES\n    {values};\n\n")
-                written += chunk
+                    rows_by_cols.setdefault(cols, []).append(row)
+                for cols, row_list in rows_by_cols.items():
+                    f.write(_insert_statement(table_name, cols, row_list))
+                written += batch
                 if written % report_every == 0 or written == rows:
-                    elapsed = time.monotonic() - t0
-                    rps     = written / elapsed if elapsed > 0 else 0
-                    pct     = written / rows * 100
-                    print(f"  {pct:5.1f}%  {written:>9,} / {rows:,}  ({rps:,.0f} rows/s)", flush=True)
+                    _report_progress(written, rows, started_at)
     except OSError as e:
         try:
             os.remove(path)
         except OSError:
             pass
         raise RuntimeError(f"write_sql failed for {table_name}: {e}") from e
-    return path, time.monotonic() - t0
+    return path, time.monotonic() - started_at
 
 
 def _sql_val_to_csv(sql_val: str) -> str:
@@ -1302,52 +1481,59 @@ def _sql_val_to_csv(sql_val: str) -> str:
     return s
 
 
+class _CsvTarget:
+    """One gzipped CSV file, for one event type."""
+
+    def __init__(self, path, cols):
+        self.path = path
+        self.row_count = 0
+        self._gz = gzip.open(path, "wt", newline="", encoding="utf-8")
+        self._writer = csv.writer(self._gz, quoting=csv.QUOTE_MINIMAL)
+        self._writer.writerow(cols)
+
+    def write(self, values_str):
+        sql_values = _split_sql_values(values_str[1:-1])
+        self._writer.writerow([_sql_val_to_csv(v) for v in sql_values])
+        self.row_count += 1
+
+    def close(self):
+        try:
+            self._gz.close()
+        except OSError:
+            pass
+
+
 def write_gzipped_csv(table_name: str, gen_fn, rows: int, out_dir: str):
     """Write one gzipped CSV per event type. Returns list of (path, row_count, elapsed_sec)."""
-    t0           = time.monotonic()
-    written      = 0
+    started_at = time.monotonic()
+    written = 0
     report_every = max(1000, rows // 20)
-    # event_type -> [gz_file, csv.writer, row_count]
-    handles = {}
-    paths   = {}
+    targets = {}   # event type -> _CsvTarget
     try:
         while written < rows:
-            event_type, cols, val_str = gen_fn()
-            if event_type not in handles:
+            event_type, cols, values_str = gen_fn()
+            if event_type not in targets:
                 path = os.path.join(out_dir, f"{table_name}__{event_type}.csv.gz")
-                paths[event_type] = path
-                gz     = gzip.open(path, "wt", newline="", encoding="utf-8")
-                writer = csv.writer(gz, quoting=csv.QUOTE_MINIMAL)
-                writer.writerow(cols)
-                handles[event_type] = [gz, writer, 0]
-            entry    = handles[event_type]
-            csv_vals = [_sql_val_to_csv(v) for v in _split_sql_values(val_str[1:-1])]
-            entry[1].writerow(csv_vals)
-            entry[2] += 1
-            written  += 1
+                targets[event_type] = _CsvTarget(path, cols)
+            targets[event_type].write(values_str)
+            written += 1
             if written % report_every == 0 or written == rows:
-                elapsed = time.monotonic() - t0
-                rps     = written / elapsed if elapsed > 0 else 0
-                pct     = written / rows * 100
-                print(f"  {pct:5.1f}%  {written:>9,} / {rows:,}  ({rps:,.0f} rows/s)", flush=True)
+                _report_progress(written, rows, started_at)
     except OSError as e:
         raise RuntimeError(f"write_gzipped_csv failed for {table_name}: {e}") from e
     finally:
-        for entry in handles.values():
-            try:
-                entry[0].close()
-            except OSError:
-                pass
+        for target in targets.values():
+            target.close()
 
-    elapsed = time.monotonic() - t0
-    return [(paths[et], entry[2], elapsed) for et, entry in handles.items()]
+    elapsed = time.monotonic() - started_at
+    return [(t.path, t.row_count, elapsed) for t in targets.values()]
 
 
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
-def main():
+def _build_parser():
     parser = argparse.ArgumentParser(description="Generate IPA ClickHouse load-test data")
     parser.add_argument("--rows",       type=int, default=1_000_000,
                         help="Rows per table (default: 1 000 000)")
@@ -1371,6 +1557,66 @@ def main():
                         help="Output format: sql (default) or gzip-csv")
     parser.add_argument("--seed",       type=int, default=None,
                         help="RNG seed for row generation (pool generation always uses seed 42)")
+    return parser
+
+
+def _parse_rows_map(parser, entries):
+    """Row counts per table: the fixed-size tables, then any TABLE=N overrides."""
+    rows_map = dict(FIXED_ROWS)
+    for entry in entries or []:
+        if "=" not in entry:
+            parser.error(f"--rows-map entries must be TABLE=N, got: {entry!r}")
+        table, n = entry.split("=", 1)
+        if table not in TABLES:
+            parser.error(f"--rows-map unknown table {table!r}")
+        try:
+            rows_map[table] = int(n)
+        except ValueError:
+            parser.error(f"--rows-map row count must be integer, got: {n!r}")
+        if rows_map[table] < 1:
+            parser.error(f"--rows-map row count must be >= 1 for {table}")
+    if rows_map.get("locations", 0) > FIXED_ROWS["locations"]:
+        parser.error(f"--rows-map locations must be <= {FIXED_ROWS['locations']} "
+                     "(one row per tenant and location id)")
+    return rows_map
+
+
+def _write_table(table_name, table_rows, args, summary):
+    """Generate one table in the chosen format and add its (name, size_mb, seconds) to summary."""
+    gen_fn = TABLES[table_name]
+    if args.format == "sql":
+        path, elapsed = write_sql(table_name, gen_fn, table_rows, args.batch_size, args.output_dir)
+        size_mb = os.path.getsize(path) / 1_048_576
+        summary.append((table_name, size_mb, elapsed))
+        print(f"  → {path}  ({size_mb:.0f} MB, {elapsed:.1f}s)\n")
+        return
+
+    results = write_gzipped_csv(table_name, gen_fn, table_rows, args.output_dir)
+    table_elapsed = results[-1][2] if results else 0
+    for path, count, _ in results:
+        size_mb = os.path.getsize(path) / 1_048_576
+        event_type = os.path.basename(path)[len(table_name) + 2:].removesuffix(".csv.gz")
+        print(f"  → {path}  ({count:,} rows, {size_mb:.1f} MB)")
+        summary.append((f"{table_name}/{event_type}", size_mb, table_elapsed))
+    print()
+
+
+def _print_summary(summary, total_elapsed, output_dir):
+    total_mb = sum(size_mb for _, size_mb, _ in summary)
+    print("─" * 62)
+    print(f"  {'table/event_type':<42}  {'size':>7}  {'time':>6}")
+    print("─" * 62)
+    for name, mb, sec in summary:
+        print(f"  {name:<42}  {mb:>6.1f}M  {sec:>5.1f}s")
+    print("─" * 62)
+    print(f"  {'TOTAL':<42}  {total_mb:>6.1f}M  {total_elapsed:>5.1f}s")
+    print()
+    print("Load into ClickHouse:")
+    print(f"  python load_clickhouse.py --host <host> --password <pw> --input-dir {output_dir}")
+
+
+def main():
+    parser = _build_parser()
     args = parser.parse_args()
 
     if args.seed is not None:
@@ -1390,34 +1636,17 @@ def main():
     if invalid:
         parser.error(f"Unknown tables: {invalid}. Valid: {list(TABLES.keys())}")
 
-    rows_map = dict(FIXED_ROWS)
-    if args.rows_map:
-        for entry in args.rows_map:
-            if "=" not in entry:
-                parser.error(f"--rows-map entries must be TABLE=N, got: {entry!r}")
-            table, n = entry.split("=", 1)
-            if table not in TABLES:
-                parser.error(f"--rows-map unknown table {table!r}")
-            try:
-                rows_map[table] = int(n)
-            except ValueError:
-                parser.error(f"--rows-map row count must be integer, got: {n!r}")
-            if rows_map[table] < 1:
-                parser.error(f"--rows-map row count must be >= 1 for {table}")
-    if "locations" in rows_map and rows_map["locations"] > FIXED_ROWS["locations"]:
-        parser.error(f"--rows-map locations must be <= {FIXED_ROWS['locations']} "
-                     "(one row per tenant and location id)")
+    rows_map = _parse_rows_map(parser, args.rows_map)
 
     biggest = max([args.rows] + [n for t, n in rows_map.items() if t != "locations"])
     set_entity_pool(args.entity_pool if args.entity_pool else max(100, biggest // 10))
-    _reset_location_seq()
 
     try:
         _validate_generators()
-        _reset_location_seq()
     except AssertionError as e:
         print(f"ERROR: column count mismatch — {e}", file=sys.stderr)
         raise SystemExit(1)
+    _reset_location_seq()   # validation drew a location row from the sequence
 
     try:
         os.makedirs(args.output_dir, exist_ok=True)
@@ -1429,45 +1658,18 @@ def main():
     print(f"Generating {total_rows:,} rows across {len(target_tables)} tables → {args.output_dir}/ ({args.format})")
     print()
 
-    total_start = time.monotonic()
-    summary     = []
-
+    started_at = time.monotonic()
+    summary = []
     for table_name in target_tables:
-        gen_fn     = TABLES[table_name]
         table_rows = rows_map.get(table_name, args.rows)
         print(f"→ {table_name}  ({table_rows:,} rows)")
         try:
-            if args.format == "sql":
-                path, elapsed = write_sql(table_name, gen_fn, table_rows, args.batch_size, args.output_dir)
-                size_mb = os.path.getsize(path) / 1_048_576
-                summary.append((table_name, size_mb, elapsed))
-                print(f"  → {path}  ({size_mb:.0f} MB, {elapsed:.1f}s)\n")
-            else:  # gzip-csv
-                results = write_gzipped_csv(table_name, gen_fn, table_rows, args.output_dir)
-                total_elapsed_table = results[-1][2] if results else 0
-                for path, count, _ in results:
-                    size_mb    = os.path.getsize(path) / 1_048_576
-                    event_type = os.path.basename(path)[len(table_name) + 2:].removesuffix(".csv.gz")
-                    print(f"  → {path}  ({count:,} rows, {size_mb:.1f} MB)")
-                    summary.append((f"{table_name}/{event_type}", size_mb, total_elapsed_table))
-                print()
+            _write_table(table_name, table_rows, args, summary)
         except RuntimeError as e:
             print(f"  ERROR: {e}", flush=True)
             raise SystemExit(1)
 
-    total_elapsed = time.monotonic() - total_start
-    total_mb      = sum(s for _, s, _ in summary)
-
-    print("─" * 62)
-    print(f"  {'table/event_type':<42}  {'size':>7}  {'time':>6}")
-    print("─" * 62)
-    for name, mb, sec in summary:
-        print(f"  {name:<42}  {mb:>6.1f}M  {sec:>5.1f}s")
-    print("─" * 62)
-    print(f"  {'TOTAL':<42}  {total_mb:>6.1f}M  {total_elapsed:>5.1f}s")
-    print()
-    print("Load into ClickHouse:")
-    print(f"  python load_clickhouse.py --host <host> --password <pw> --input-dir {args.output_dir}")
+    _print_summary(summary, time.monotonic() - started_at, args.output_dir)
 
 
 if __name__ == "__main__":
