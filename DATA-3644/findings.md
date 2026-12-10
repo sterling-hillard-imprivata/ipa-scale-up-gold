@@ -5,7 +5,7 @@ The first version of this note (2026-12-03) was written against an earlier draft
 its retention-config finding (#3) described a `name = 'Settings'` row that the merged design does
 not read. Corrected below.
 
-Check any change to the generator with `python3 -I check_views.py` (see "Verification").
+Check any change to the generator with `python3 -I local_check.py` (see "Verification").
 
 ## Root causes (all three had to be fixed)
 
@@ -87,11 +87,11 @@ refreshed, they read Bronze at query time.
 |------|--------|
 | `generate_data.py` | `_TS_MAX_MS` to 2026-12-01; `custom-settings` retention snapshots; shared entity index for cross-event joins; empty workflow ids; patient source labels; `Photo` and `ReEnrollment` update types; NULL `hl7_sent_timestamp` when unsent; UUID per-tenant location ids and a `locations` output; `--entity-pool` |
 | `test_generate_data.py` | `TestInactivePatientsPrerequisites` rewritten for the current views; new `TestCorrelatedEntities`, `TestHl7Flags`, `TestLocations` |
-| `check_views.py` | new: applies the real migrations to `clickhouse local`, loads generated data, asserts each view branch returns rows |
+| `local_check.py` | new: applies the real migrations to `clickhouse local`, loads generated data, asserts each view branch returns rows |
 
 ## Verification
 
-`python3 -I check_views.py --rows 20000` applies 00021-00028, 00031-00032, 00035, 00037-00042 and
+`python3 -I local_check.py --rows 20000` applies 00021-00028, 00031-00032, 00035, 00037-00042 and
 00044-00053 to a scratch database on the bundled `clickhouse` binary (26.11.1.2604), with a stub of
 `icp_idv.idv_proofing_events_silver_mv` filled by the generator's opt-in `idv_proofing_events_silver_mv`
 output (00051 and 00053 read it), and runs 40 checks. Result: all pass at 5,000 rows per table.

@@ -21,6 +21,8 @@ patient_secure views this data feeds:
                                              arm 7  Enrollment: ReEnrollment
     00045  inactive_patients               patients with no activity inside the retention period
     00046  audit_extract                   patient audit events, deletions resolved to their creation
+    00047  patient_update_history
+    00048  imported_data
     00049  hl7_outbound_summary            failed / successful / unsent photo uploads
     00050  face_biometric_enrollment_licenses
     00051  idv_entitlement_inquiries       finished ID-proofing inquiries (reads icp_idv)
@@ -30,7 +32,7 @@ patient_secure views this data feeds:
 Rows are correlated across tables (see "Correlated entities"): the gold views
 (activity_extract, inactive_patients, audit_extract, face_biometric_enrollment_licenses,
 ...) join events by tenant, workflow, patient and authenticator, so independently random
-rows would leave them near-empty. Check the result with check_views.py.
+rows would leave them near-empty. Check the result with local_check.py.
 
 All tables live in the patient_secure schema. Each table has 9 shared
 metadata_* columns plus event-type-specific column groups. Each INSERT

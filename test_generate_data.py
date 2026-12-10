@@ -9,6 +9,8 @@ migrations are referred to by number; the views they define are:
                                            success, arm 2 = duplicate found, arm 7 = re-enrollment
     00045  inactive_patients               patients with no activity inside the retention period
     00046  audit_extract                   patient audit events, deletions resolved to their creation
+    00047  patient_update_history
+    00048  imported_data
     00049  hl7_outbound_summary            failed / successful / unsent photo uploads
     00050  face_biometric_enrollment_licenses
     00051  idv_entitlement_inquiries       finished ID-proofing inquiries (reads icp_idv)
@@ -413,7 +415,7 @@ class TestWriteGzippedCsv(SeededTestCase):
 
 class TestInactivePatientsPrerequisites(SeededTestCase):
     """
-    The data inactive_patients needs in order to return rows. check_views.py proves this against
+    The data inactive_patients needs in order to return rows. local_check.py proves this against
     the real views; these tests catch the generator drifting before that run.
     """
     POOL = 1000
@@ -777,19 +779,16 @@ class TestColumnValues(SeededTestCase):
 class TestCloudCheckScoping(unittest.TestCase):
     def test_every_view_reference_is_filtered_by_tenant_prefix(self):
         import cloud_check
-        cloud_check.PREFIX, cloud_check._PREFIX_GIVEN = "lt1m_", True
-        try:
-            for _name, sql, _min in cloud_check.CHECKS:
-                out = cloud_check.scoped(sql)
-                self.assertEqual(out.count("patient_secure."), sql.count("patient_secure."))
-                self.assertEqual(out.count("startsWith(tenant_id, 'lt1m_')"), sql.count("patient_secure."), sql)
-        finally:
-            cloud_check.PREFIX, cloud_check._PREFIX_GIVEN = "tenant_00", False
+        for check in cloud_check.CHECKS:
+            out = cloud_check.scoped(check.sql, "lt1m_")
+            self.assertEqual(out.count("patient_secure."), check.sql.count("patient_secure."))
+            self.assertEqual(out.count("startsWith(tenant_id, 'lt1m_')"),
+                             check.sql.count("patient_secure."), check.sql)
 
     def test_no_prefix_leaves_queries_untouched(self):
         import cloud_check
-        for _name, sql, _min in cloud_check.CHECKS:
-            self.assertEqual(cloud_check.scoped(sql), sql)
+        for check in cloud_check.CHECKS:
+            self.assertEqual(cloud_check.scoped(check.sql, None), check.sql)
 
 
 if __name__ == "__main__":
