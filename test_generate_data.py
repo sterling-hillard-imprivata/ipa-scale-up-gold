@@ -21,41 +21,26 @@ import gzip
 import json
 import os
 import random
+import re
 import tempfile
 import unittest
 import uuid
+from typing import NamedTuple
 
+from generator_common import (
+    _arr_act_matches, _arr_bio_matches, _arr_id_tuples, _authenticator_of, _base_ts, ch_str,
+    DAY_MS, _deletion_ts, _LOCATIONS, _LOCATIONS_PER_TENANT, _map_ss, _METADATA_COLS,
+    _patient_of, _PATIENTS, rand_ts, rand_ts_after, set_entity_pool, set_tenant_prefix,
+    _SETTINGS_NAME, _tenant_of, _TENANTS, _TS_MAX_MS, _TS_MIN_MS, _workflow_of,
+)
+from table_generators import (
+    _ACTIVITY_MIX, _FACE_BIO_MIX, FIXED_ROWS, _gen_activity_row, _gen_config_audit_row,
+    _gen_data_import_row, _gen_face_biometric_row, _gen_hl7_row, _gen_idv_row,
+    _gen_location_row, _gen_patient_audit_row, _gen_photo_row, OPT_IN_TABLES, _PAT_AUDIT_MIX,
+    _PHOTO_MIX, _reset_location_seq, TABLE_DATABASES, TABLES,
+)
 from generate_data import (
-    _METADATA_COLS,
-    _PAT_AUDIT_TYPES, _PAT_AUDIT_WEIGHTS,
-    _ACTIVITY_TYPES, _ACTIVITY_WEIGHTS,
-    _FACE_BIO_TYPES, _FACE_BIO_WEIGHTS,
-    _PHOTO_TYPES, _PHOTO_WEIGHTS,
-    DAY_MS, _TS_MIN_MS, _TS_MAX_MS,
-    TABLES, FIXED_ROWS, TABLE_DATABASES, OPT_IN_TABLES, _gen_idv_row,
-    _LOCATIONS, _LOCATIONS_PER_TENANT, _TENANTS, _SETTINGS_NAME,
-    _PATIENTS, _tenant_of, _patient_of, _workflow_of, _user_of, _authenticator_of,
-    _base_ts, _deletion_ts, set_entity_pool, _reset_location_seq, set_tenant_prefix,
-    _split_sql_values,
-    _sql_val_to_csv,
-    _validate_generators,
-    ch_str,
-    rand_ts,
-    rand_ts_after,
-    write_sql,
-    write_gzipped_csv,
-    _gen_patient_audit_row,
-    _gen_activity_row,
-    _gen_data_import_row,
-    _gen_face_biometric_row,
-    _gen_config_audit_row,
-    _gen_photo_row,
-    _gen_hl7_row,
-    _gen_location_row,
-    _arr_id_tuples,
-    _arr_act_matches,
-    _arr_bio_matches,
-    _map_ss,
+    _split_sql_values, _sql_val_to_csv, _validate_generators, write_gzipped_csv, write_sql,
 )
 
 
@@ -234,10 +219,10 @@ class TestFormatters(unittest.TestCase):
 
 
 WEIGHTED = [
-    ("patient_audit_events", _gen_patient_audit_row, _PAT_AUDIT_TYPES, _PAT_AUDIT_WEIGHTS),
-    ("activity_events", _gen_activity_row, _ACTIVITY_TYPES, _ACTIVITY_WEIGHTS),
-    ("face_biometric_events", _gen_face_biometric_row, _FACE_BIO_TYPES, _FACE_BIO_WEIGHTS),
-    ("photo_events", _gen_photo_row, _PHOTO_TYPES, _PHOTO_WEIGHTS),
+    ("patient_audit_events", _gen_patient_audit_row, _PAT_AUDIT_MIX),
+    ("activity_events", _gen_activity_row, _ACTIVITY_MIX),
+    ("face_biometric_events", _gen_face_biometric_row, _FACE_BIO_MIX),
+    ("photo_events", _gen_photo_row, _PHOTO_MIX),
 ]
 UNWEIGHTED = [
     ("data_import_events", _gen_data_import_row),
@@ -259,20 +244,21 @@ class TestGeneratedRows(SeededTestCase):
                     _check_row(self, name, gen_fn)
 
     def test_weighted_tables_start_with_metadata_cols(self):
-        for name, gen_fn, *_ in WEIGHTED:
+        for name, gen_fn, _mix in WEIGHTED:
             with self.subTest(table=name):
                 _, cols, _, _ = _check_row(self, name, gen_fn)
                 self.assertEqual(cols[:len(_METADATA_COLS)], _METADATA_COLS)
 
     def test_event_names_follow_the_weights(self):
-        for name, gen_fn, types, weights in WEIGHTED:
+        for name, gen_fn, mix in WEIGHTED:
             with self.subTest(table=name):
-                counts = dict.fromkeys(types, 0)
+                counts = dict.fromkeys(mix.types, 0)
                 for _ in range(2000):
                     _, cols, _, fields = _check_row(self, name, gen_fn)
                     counts[_event_name(cols, fields)] += 1
-                for t, w in zip(types, weights):
-                    self.assertAlmostEqual(counts[t] / 2000, w / sum(weights), delta=0.05, msg=t)
+                for event_type, weight in zip(mix.types, mix.weights):
+                    self.assertAlmostEqual(counts[event_type] / 2000, weight / sum(mix.weights),
+                                           delta=0.05, msg=event_type)
 
     def test_data_import_has_processing_result_cols(self):
         _, cols, _, _ = _check_row(self, "data_import_events", _gen_data_import_row)
@@ -582,10 +568,10 @@ class TestCorrelatedEntities(SeededTestCase):
 
     def test_entity_pool_is_bounded(self):
         set_entity_pool(10 ** 9)
-        from generate_data import _entity_pool
+        from generator_common import _entity_pool
         self.assertEqual(_entity_pool, len(_PATIENTS))
         set_entity_pool(0)
-        from generate_data import _entity_pool as n2
+        from generator_common import _entity_pool as n2
         self.assertEqual(n2, 1)
 
 
@@ -722,6 +708,70 @@ class TestTenantPrefix(unittest.TestCase):
         for bad in ("", "a'b", "x" * 21, "ten ant", "a;b"):
             with self.assertRaises(ValueError):
                 set_tenant_prefix(bad)
+
+
+_UUID = r"'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'"
+
+
+class ColumnRule(NamedTuple):
+    """Columns whose name matches `columns` must hold a value that matches `value`."""
+    holds: str
+    columns: re.Pattern
+    value: re.Pattern
+
+    @classmethod
+    def of(cls, holds, columns, value):
+        return cls(holds, re.compile(columns), re.compile(value))
+
+
+# A builder returns its values in the order of its columns tuple, and only the count is checked
+# elsewhere, so a value in the wrong column would pass. These rules catch a value that doesn't
+# look like what its column's name says it should.
+COLUMN_RULES = [
+    ColumnRule.of("an ISO timestamp", r"(createdAt|readAt|searchedAt|deletedAt)$",
+                  r"'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ'"),
+    ColumnRule.of("epoch milliseconds", r"(occurredAt|Timestamp|_timestamp)$", r"\d{13}|NULL"),
+    ColumnRule.of("a uuid", r"((?<!match_)patientId|eventId|locationId|consentId|photoId|fhirResourceId"
+                            r"|import_job_id|outbound_event_id|patient_id|inquiry_id|authenticatorId"
+                            r"|catalogId)$", _UUID),
+    ColumnRule.of("a uuid, or empty when unset", r"(workflowId|match_patientId)$", rf"{_UUID}|''"),
+    ColumnRule.of("a user id", r"(enrollment_userId|deletion_userId|verification_userId|match_userId)$",
+                  r"'user_\d{6}'"),
+    ColumnRule.of("a match score", r"matchingScore$", r"\d\.\d{4}"),
+    ColumnRule.of("an array", r"(identifiers|matches|patientIds|demographicTypes)$", r"\[.*\]"),
+    ColumnRule.of("a 0/1 flag", r"(isEncrypted|required|granted|errored|processed|is_archived)$", r"[01]"),
+    ColumnRule.of("a date", r"dateOfBirth$", r"'\d{4}-\d\d-\d\d'"),
+]
+
+
+class TestColumnValues(SeededTestCase):
+    POOL = 1000
+
+    def setUp(self):
+        super().setUp()
+        self.rows_by_table = {}
+        for table, gen_fn in TABLES.items():
+            _reset_location_seq()
+            self.rows_by_table[table] = generate_rows(gen_fn, 400)
+
+    def cells(self, rule):
+        """(table.column, raw value) for every cell whose column the rule applies to."""
+        return [(f"{table}.{col}", value)
+                for table, rows in self.rows_by_table.items()
+                for row in rows
+                for col, value in row.items()
+                if rule.columns.search(col)]
+
+    def test_values_look_like_their_column_names(self):
+        for rule in COLUMN_RULES:
+            with self.subTest(holds=rule.holds):
+                for column, value in self.cells(rule):
+                    self.assertRegex(value, f"^(?:{rule.value.pattern})$", f"{column} should be {rule.holds}")
+
+    def test_every_rule_applies_to_some_column(self):
+        for rule in COLUMN_RULES:
+            with self.subTest(holds=rule.holds):
+                self.assertTrue(self.cells(rule), "no column matches, so this rule checks nothing")
 
 
 class TestCloudCheckScoping(unittest.TestCase):

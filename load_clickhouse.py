@@ -103,7 +103,7 @@ def _find_targets(input_dir: str, tables_filter: list | None) -> dict:
     return result
 
 
-# Tables that live outside the --database (kept in step with TABLE_DATABASES in generate_data.py;
+# Tables that live outside the --database (kept in step with TABLE_DATABASES in table_generators.py;
 # SQL files already carry the database in their INSERT statements).
 _TABLE_DATABASES = {"idv_proofing_events_silver_mv": "icp_idv"}
 
