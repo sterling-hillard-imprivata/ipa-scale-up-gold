@@ -18,11 +18,10 @@ class Check(NamedTuple):
         return value == 0 if self.minimum == 0 else value >= self.minimum
 
 
-# entitlements_usage is a parameterized view; the window covers all generated timestamps.
-ENT_USAGE = ("SELECT sum(entitlement_usage) FROM patient_secure.entitlements_usage("
-             "tenants=[], source='', start_datetime=toDateTime64('2021-01-01 00:00:00', 3, 'UTC'), "
-             "end_datetime=toDateTime64('2027-01-01 00:00:00', 3, 'UTC')) "
-             "WHERE entitlement_type = '{t}'")
+# entitlements_usage is a plain view with one row per day; source = '' keeps only the all-sources rows, so the
+# sum over every day covers all generated timestamps without counting a per-source row twice.
+ENT_USAGE = ("SELECT sum(entitlement_usage) FROM patient_secure.entitlements_usage "
+             "WHERE source = '' AND entitlement_type = '{t}'")
 
 # Each check pins one branch of a view that the generator has to reach; the comments name the
 # migration that defines the view.
@@ -130,9 +129,8 @@ CHECKS = [
           "SELECT count() FROM patient_secure.activity_summary", 1),
 ]
 
-# Run by local_check.py only. cloud_check.py imports CHECKS and rewrites every patient_secure.<view> into a
-# tenant-scoped subquery, which cannot express a parameterized view, and icp_idv is the real pipeline's
-# table there, not this project's stub.
+# Run by local_check.py only. icp_idv is the real pipeline's table in the cloud, not this project's stub, so
+# these checks, which read it, are not run by cloud_check.py.
 IDV_CHECKS = [
     # 00051 / 00053 (read icp_idv)
     Check("idv_entitlement_inquiries returns rows",
