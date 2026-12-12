@@ -3,10 +3,13 @@ correlates rows across tables, timestamp helpers and the SQL value formatters. T
 generators are in table_generators.py and the command line is in generate_data.py; the module
 docstring there explains the migration numbers that comments refer to."""
 
+import base64
 import datetime
 import random
 import re
 import uuid
+
+import ipa_profile
 
 # ---------------------------------------------------------------------------
 # Shared fake data pools
@@ -32,6 +35,7 @@ _NS_WORKFLOW = 1
 _NS_AUTHENTICATOR = 2
 _NS_CATALOG = 3
 _NS_INQUIRY = 4
+_NS_IMPORT_JOB = 5
 
 
 def _derived_uuid(namespace: int, n: int) -> str:
@@ -153,6 +157,8 @@ def _pick_entity() -> int:
 
 
 def _tenant_of(k: int) -> str:
+    if _active is not None:
+        return _TENANTS[_active.tenant_index(k)]
     return _TENANTS[k % len(_TENANTS)]
 
 
@@ -179,6 +185,8 @@ def _catalog_of(k: int, j: int) -> str:
 def _base_ts(k: int) -> int:
     """A point in the range that depends only on k, leaving a week of headroom at the end
     so events placed after it still fall inside the range."""
+    if _active is not None:
+        return _active.base_ts(k)
     span = _TS_MAX_MS - _TS_MIN_MS - 7 * DAY_MS
     return _TS_MIN_MS + (k * _TS_SPREAD) % span
 
@@ -191,7 +199,16 @@ def _near(k: int, max_offset_ms: int = 3_600_000) -> int:
 def _deletion_ts(k: int) -> int:
     """A deletion time for entity k: 10% fall 1 to 30 days before its base time (a deletion
     that precedes its enrollment, which 00050 keeps, as Snowflake V1.155 did); the rest fall
-    1 to 400 days after."""
+    1 to 400 days after. In profile mode the delay after the base time follows the real
+    distribution (most deletions land the same day) and a deletion before creation occurs at
+    the profile's rate."""
+    if _active is not None:
+        if random.random() < _active.deletion_before_creation:
+            t = _base_ts(k) - random.randint(1, 30) * DAY_MS
+        else:
+            # An hour past the base time keeps the deletion after the creation's own offset.
+            t = _base_ts(k) + 3_600_000 + _active.deletion_delay_ms() + random.randint(0, DAY_MS - 1)
+        return max(_TS_MIN_MS, min(t, _TS_MAX_MS))
     if random.random() < 0.10:
         t = _base_ts(k) - random.randint(1, 30) * DAY_MS
     else:
@@ -199,11 +216,27 @@ def _deletion_ts(k: int) -> int:
     return max(_TS_MIN_MS, min(t, _TS_MAX_MS))
 
 
-def _maybe_empty_workflow(workflow_id: str) -> str:
+def _maybe_empty_workflow(workflow_id: str, table: str = None) -> str:
+    """workflow_id, or '' for the few events the source leaves without one. Profile mode needs
+    the source table, whose real empty-workflow rate differs a lot between tables."""
+    if _active is not None:
+        if table is None:
+            raise ValueError("profile mode needs the source table to look up its empty-workflow rate")
+        return "" if random.random() < _active.empty_workflow_rate(table) else workflow_id
     return "" if random.random() < _EMPTY_WORKFLOW_RATE else workflow_id
 
 
-def _location_of(tenant_id: str) -> str:
+def _location_of(tenant_id: str, table: str = None):
+    """A location the tenant owns. In profile mode most events carry none (None) and most
+    tenants own none; `table` is the source table whose real null-location rate applies."""
+    if _active is not None:
+        if table is None:
+            raise ValueError("profile mode needs the source table to look up its null-location rate")
+        owned = _active.location_range(_TENANT_IDX[tenant_id])
+        if owned is None or random.random() >= _active.location_probability(table):
+            return None
+        first, count = owned
+        return _LOCATIONS[first + random.randrange(count)]
     i = _TENANT_IDX[tenant_id] * _LOCATIONS_PER_TENANT
     return _LOCATIONS[i + random.randrange(_LOCATIONS_PER_TENANT)]
 
@@ -312,6 +345,111 @@ def _match_score():
 
 
 def _rand_identifiers(n=None):
+    if _active is not None:
+        return _profile_identifiers(n)
     n = n if n is not None else random.randint(1, 3)
     tags = random.sample(_IDENTIFIER_TAGS, min(n, len(_IDENTIFIER_TAGS)))
     return [(tag, _rand_uuid()[:8]) for tag in tags]
+
+
+# ---------------------------------------------------------------------------
+# Profile mode
+#
+# apply_profile() reshapes the shared pools to follow a profile of the real data (see
+# ipa_profile.py); clear_profile() restores the built-in pools. Like set_tenant_prefix, both
+# change the module's lists in place, so modules that imported them see the change. Code that
+# needs a different value in profile mode asks active_profile() at call time.
+# ---------------------------------------------------------------------------
+
+_active = None
+_LEGACY_LOCATIONS = list(_LOCATIONS)
+_LEGACY_TS = (_TS_MIN_MS, _TS_MAX_MS)
+# Tenant index (0 = heaviest) of each location while a profile is active, parallel to _LOCATIONS.
+_LOCATION_TENANT = []
+_OID_TAGS = [f"urn:oid:1.2.3.4.5.6.7.{i}" for i in range(1, 9)]
+
+
+def active_profile():
+    """The Profile in effect, or None for the built-in distributions."""
+    return _active
+
+
+def apply_profile(data: dict, prefix: str, end_date=None):
+    """Switch the shared pools to the profile `data` (parsed by ipa_profile.load_profile).
+    Tenants become <prefix>0001..<prefix>NNNN, heaviest first; locations, the timeline and
+    every sampler follow the profile. Returns the Profile."""
+    global _active, _TS_MIN_MS, _TS_MAX_MS
+    set_tenant_prefix(prefix)          # validates the prefix
+    profile = ipa_profile.Profile(data, end_date)
+    _TENANTS[:] = [f"{prefix}{i:04d}" for i in range(1, profile.tenant_count + 1)]
+    _TENANT_IDX.clear()
+    _TENANT_IDX.update({t: i for i, t in enumerate(_TENANTS)})
+    _LOCATIONS[:] = [_derived_uuid(_NS_LOCATION, i) for i in range(profile.location_total)]
+    _LOCATION_TENANT[:] = [i for i, n in enumerate(profile.location_counts) for _ in range(n)]
+    _TS_MIN_MS, _TS_MAX_MS = profile.window_start_ms, profile.window_end_ms
+    _active = profile
+    return profile
+
+
+def clear_profile(prefix: str = "tenant_") -> None:
+    """Back to the built-in 50 tenants (named with `prefix`), their locations and timeline."""
+    global _active, _TS_MIN_MS, _TS_MAX_MS
+    _active = None
+    set_tenant_prefix(prefix)
+    _LOCATIONS[:] = _LEGACY_LOCATIONS
+    _LOCATION_TENANT.clear()
+    _TS_MIN_MS, _TS_MAX_MS = _LEGACY_TS
+
+
+def _resolve_label(label):
+    """A profile category label as a value. Labels in angle brackets stand for a class of
+    value that identifies no one in the profile; each becomes a synthetic one."""
+    if label == "<null>":
+        return None
+    if label == "<uuid>":
+        return _rand_uuid()
+    if label == "<email>":
+        return f"{random.choice(_USERS)}@example.com"
+    if label == "<service-account>":
+        name = f"ipa-{_rand_uuid()[:13].upper().replace('-', '')}"
+        return f"{name}@{name}.example.com"
+    if label == "<base64>":
+        return base64.b64encode(random.choice(_USERS).encode()).decode()
+    if label == "<oid>":
+        return random.choice(_OID_TAGS)
+    if label == "<other>":
+        return random.choice(_USERS)
+    return label
+
+
+def _profile_pick(category):
+    return _resolve_label(_active.pick(category))
+
+
+def _pick_source(category):
+    """A patient/activity source: the built-in list, or the category's real mix in profile mode."""
+    if _active is not None:
+        return _profile_pick(category)
+    return random.choice(_PATIENT_SOURCES)
+
+
+def _profile_identifier():
+    tag_class = _active.identifier_parts["identifier_tag"].pick()
+    value_class = _active.identifier_parts["identifier_value"].pick()
+    tag = {"oid": lambda: random.choice(_OID_TAGS), "uuid": _rand_uuid}.get(
+        tag_class, lambda: random.choice(_IDENTIFIER_TAGS))()
+    if value_class == "uuid":
+        value = _rand_uuid()
+    elif value_class == "letter-digits":
+        value = random.choice("AEZ") + str(random.randint(10_000, 99_999_999))
+    elif value_class == "digits":
+        value = str(random.randint(100_000, 99_999_999))
+    else:
+        value = _rand_uuid()[:8]
+    return tag, value
+
+
+def _profile_identifiers(n):
+    if n is None:
+        n = {"one": 1, "many": random.randint(2, 3)}.get(_active.pick_shape("identifiers_count"), 0)
+    return [_profile_identifier() for _ in range(n)]

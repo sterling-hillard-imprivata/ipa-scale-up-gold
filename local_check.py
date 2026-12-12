@@ -110,6 +110,7 @@ def generate_sql(args, sql_dir):
         [sys.executable, os.path.join(HERE, "generate_data.py"),
          "--rows", str(args.rows), "--seed", str(args.seed),
          "--tenant-prefix", args.tenant_prefix, "--output-dir", sql_dir,
+         *(["--profile", args.profile] if args.profile else []),
          "--tables", *TABLES],
         capture_output=True, text=True)
     if result.returncode != 0:
@@ -156,6 +157,7 @@ def main():
     ap.add_argument("--rows", type=int, default=20_000, help="rows per Bronze table (default 20000)")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--tenant-prefix", default="tenant_", help="passed to generate_data.py")
+    ap.add_argument("--profile", default=None, help="passed to generate_data.py (data shaped after the real data)")
     ap.add_argument("--migrations", default=DEFAULT_MIGRATIONS)
     ap.add_argument("--clickhouse", default=os.path.join(HERE, "clickhouse"))
     ap.add_argument("--keep", action="store_true", help="keep the working directory and print its path")

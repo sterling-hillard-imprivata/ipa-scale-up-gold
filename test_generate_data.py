@@ -20,10 +20,13 @@ migrations are referred to by number; the views they define are:
 import csv
 import datetime
 import gzip
+import hashlib
 import json
 import os
 import random
 import re
+import subprocess
+import sys
 import tempfile
 import unittest
 import uuid
@@ -39,8 +42,9 @@ from table_generators import (
     _ACTIVITY_MIX, _FACE_BIO_MIX, FIXED_ROWS, _gen_activity_row, _gen_config_audit_row,
     _gen_data_import_row, _gen_face_biometric_row, _gen_hl7_row, _gen_idv_row,
     _gen_location_row, _gen_patient_audit_row, _gen_photo_row, OPT_IN_TABLES, _PAT_AUDIT_MIX,
-    _PHOTO_MIX, _reset_location_seq, TABLE_DATABASES, TABLES,
+    _PHOTO_MIX, _reset_location_seq, TABLE_DATABASES, TABLES, apply_profile, clear_profile,
 )
+from ipa_profile import ProfileError, load_profile
 from generate_data import (
     _split_sql_values, _sql_val_to_csv, _validate_generators, write_gzipped_csv, write_sql,
 )
@@ -789,6 +793,287 @@ class TestCloudCheckScoping(unittest.TestCase):
         import cloud_check
         for check in cloud_check.CHECKS:
             self.assertEqual(cloud_check.scoped(check.sql, None), check.sql)
+
+
+# ---------------------------------------------------------------------------
+# Profile mode
+# ---------------------------------------------------------------------------
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROFILE_PATH = os.path.join(HERE, "snowflake_profile.json")
+
+# SHA-256 prefix of repr() of 300 rows per table at seed 123 and an entity pool of 1000, from the
+# generators before profile mode existed. Built-in output must not move when profile mode is off;
+# update these only when the built-in distributions are changed on purpose.
+LEGACY_DIGESTS = {
+    "patient_audit_events": "f08be6d39495edb3",
+    "activity_events": "475a7baa9ebd93ee",
+    "data_import_events": "e913547b636b26d9",
+    "face_biometric_events": "1020cdef69bbb207",
+    "configuration_audit_events": "977c0d672344824a",
+    "photo_events": "b0bca4b97aba337e",
+    "hl7_outbound_events": "7f3f252252a7420b",
+    "locations": "1320ed63af820365",
+    "idv_proofing_events_silver_mv": "e8cc2cc702a28f8f",
+}
+
+
+def profile_data():
+    with open(PROFILE_PATH) as f:
+        return json.load(f)
+
+
+class TestLegacyOutputUnchanged(unittest.TestCase):
+    def tearDown(self):
+        set_entity_pool(100_000)
+
+    def test_built_in_rows_match_the_pre_profile_digests(self):
+        set_entity_pool(1000)
+        random.seed(123)
+        for name, gen_fn in TABLES.items():
+            _reset_location_seq()
+            digest = hashlib.sha256()
+            for _ in range(300):
+                digest.update(repr(gen_fn()).encode())
+            self.assertEqual(digest.hexdigest()[:16], LEGACY_DIGESTS[name], name)
+
+    def test_clearing_a_profile_restores_the_built_in_output(self):
+        apply_profile(PROFILE_PATH, "tenant_")
+        clear_profile("tenant_")
+        self.test_built_in_rows_match_the_pre_profile_digests()
+        self.assertEqual(len(_TENANTS), 50)
+        self.assertEqual(FIXED_ROWS["locations"], 50 * _LOCATIONS_PER_TENANT)
+
+
+class TestProfileLoading(unittest.TestCase):
+    def write(self, mutate):
+        data = profile_data()
+        mutate(data)
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        self.addCleanup(os.remove, tmp.name)
+        json.dump(data, tmp)
+        tmp.close()
+        return tmp.name
+
+    def test_committed_profile_loads(self):
+        load_profile(PROFILE_PATH)
+
+    def test_missing_file_is_an_error(self):
+        with self.assertRaisesRegex(ProfileError, "not found"):
+            load_profile("/nonexistent/profile.json")
+
+    def test_not_json_is_an_error(self):
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        self.addCleanup(os.remove, tmp.name)
+        tmp.write("{not json")
+        tmp.close()
+        with self.assertRaisesRegex(ProfileError, "cannot read profile"):
+            load_profile(tmp.name)
+
+    def test_missing_key_names_the_key(self):
+        path = self.write(lambda d: d["rates"]["patient_audit_deletions"].pop("empty_workflow"))
+        with self.assertRaisesRegex(ProfileError, r"missing 'rates\.patient_audit_deletions\.empty_workflow'"):
+            load_profile(path)
+
+    def test_wrong_version_is_an_error(self):
+        path = self.write(lambda d: d.update(profile_version=99))
+        with self.assertRaisesRegex(ProfileError, "version 99"):
+            load_profile(path)
+
+    def test_empty_distribution_is_an_error(self):
+        path = self.write(lambda d: d["categories"].update(patient_creation_sex={}))
+        with self.assertRaisesRegex(ProfileError, "patient_creation_sex"):
+            load_profile(path)
+
+    def test_failed_apply_leaves_the_built_in_pools(self):
+        path = self.write(lambda d: d["shapes"].pop("identifiers_count"))
+        with self.assertRaises(ProfileError):
+            apply_profile(path, "tenant_")
+        self.assertEqual(len(_TENANTS), 50)
+        self.assertEqual(FIXED_ROWS["locations"], 50 * _LOCATIONS_PER_TENANT)
+
+    def test_committed_profile_holds_no_emails_or_ids(self):
+        with open(PROFILE_PATH) as f:
+            text = f.read()
+        self.assertIsNone(re.search(r"[\w.+-]+@[\w-]+\.[\w.]+", text), "email address in profile")
+        self.assertIsNone(re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", text),
+                          "uuid in profile")
+
+    def test_cli_rejects_a_missing_profile_and_a_lone_end_date(self):
+        script = os.path.join(HERE, "generate_data.py")
+        out = subprocess.run([sys.executable, script, "--profile", "/nonexistent.json", "--rows", "1"],
+                             capture_output=True, text=True)
+        self.assertEqual(out.returncode, 2)
+        self.assertIn("not found", out.stderr)
+        out = subprocess.run([sys.executable, script, "--end-date", "2025-01-01", "--rows", "1"],
+                             capture_output=True, text=True)
+        self.assertEqual(out.returncode, 2)
+        self.assertIn("--end-date only applies with --profile", out.stderr)
+
+
+class ProfileCase(SeededTestCase):
+    """Applies the committed profile for the test and restores the built-in pools afterwards."""
+    POOL = 2000
+    END_DATE = None
+
+    def setUp(self):
+        super().setUp()
+        self.profile = apply_profile(PROFILE_PATH, "tenant_", self.END_DATE)
+        self.addCleanup(clear_profile, "tenant_")
+        self.real = profile_data()
+
+
+class TestProfileShape(ProfileCase):
+    N = 12000
+
+    def test_tenants_follow_the_profile_concentration(self):
+        self.assertEqual(len(_TENANTS), self.profile.tenant_count)
+        self.assertEqual(_TENANTS[0], "tenant_0001")
+        rows = generate_rows(_gen_patient_audit_row, self.N)
+        counts = {}
+        for r in rows:
+            counts[r.text("metadata_tenantId")] = counts.get(r.text("metadata_tenantId"), 0) + 1
+        top = max(counts.values()) / len(rows)
+        self.assertAlmostEqual(top, self.profile.tenant_weights[0], delta=0.04)
+        top10 = sum(sorted(counts.values())[-10:]) / len(rows)
+        self.assertAlmostEqual(top10, sum(self.profile.tenant_weights[:10]), delta=0.04)
+
+    def test_event_mixes_sum_to_one_and_follow_the_profile(self):
+        for mix in (_ACTIVITY_MIX, _PAT_AUDIT_MIX):
+            self.assertAlmostEqual(sum(mix.weights), 1.0, places=6)
+        weights = dict(zip(_PAT_AUDIT_MIX.types, _PAT_AUDIT_MIX.weights))
+        self.assertGreater(weights["PatientRead"], 0.3)
+        # Event types the profile lacks keep their built-in share.
+        self.assertAlmostEqual(weights["ConsentSaved"], 0.5 / sum(_PAT_AUDIT_MIX.initial.values()), places=6)
+        activity = dict(zip(_ACTIVITY_MIX.types, _ACTIVITY_MIX.weights))
+        self.assertAlmostEqual(activity["WorkflowStarted"], 16.9 / sum(_ACTIVITY_MIX.initial.values()), places=6)
+
+    def test_every_generator_still_returns_one_value_per_column(self):
+        _validate_generators()
+
+    def test_deletions_mostly_have_no_workflow(self):
+        rows = generate_rows(_gen_patient_audit_row, self.N, "PatientDeletion")
+        empty = sum(1 for r in rows if r.text("metadata_workflowId") == "") / len(rows)
+        self.assertAlmostEqual(empty, self.real["rates"]["patient_audit_deletions"]["empty_workflow"], delta=0.05)
+
+    def test_workflow_rates_differ_by_table(self):
+        creations = generate_rows(_gen_patient_audit_row, self.N, "PatientCreation")
+        empty = sum(1 for r in creations if r.text("metadata_workflowId") == "") / len(creations)
+        self.assertAlmostEqual(empty, self.real["rates"]["patient_audit_creations"]["empty_workflow"], delta=0.03)
+
+    def test_most_events_carry_no_location(self):
+        rows = generate_rows(_gen_patient_audit_row, self.N, "PatientCreation")
+        null = sum(1 for r in rows if r.is_null("patientCreated_locationId")) / len(rows)
+        self.assertAlmostEqual(null, self.real["rates"]["patient_audit_creations"]["null_location"], delta=0.05)
+        reads = generate_rows(_gen_patient_audit_row, self.N, "PatientRead")
+        self.assertTrue(all(r.is_null("patientRead_locationId") for r in reads))
+
+    def test_event_locations_belong_to_the_event_tenant(self):
+        _reset_location_seq()
+        owner = {r.text("id"): r.text("tenant_id")
+                 for r in generate_rows(_gen_location_row, FIXED_ROWS["locations"])}
+        seen = 0
+        for row in generate_rows(_gen_patient_audit_row, self.N, "PatientCreation"):
+            if not row.is_null("patientCreated_locationId"):
+                seen += 1
+                self.assertEqual(owner[row.text("patientCreated_locationId")], row.text("metadata_tenantId"))
+        self.assertGreater(seen, 0)
+
+    def test_locations_table_follows_the_profile(self):
+        self.assertEqual(FIXED_ROWS["locations"], len(_LOCATIONS))
+        _reset_location_seq()
+        rows = generate_rows(_gen_location_row, FIXED_ROWS["locations"])
+        keys = [(r.text("tenant_id"), r.text("id")) for r in rows]
+        self.assertEqual(len(set(keys)), len(keys), "(tenant_id, id) must be unique")
+        self.assertEqual(len({k[0] for k in keys}), self.real["locations"]["tenants_with_locations"])
+        archived = sum(1 for r in rows if r["is_archived"] == "1") / len(rows)
+        self.assertAlmostEqual(archived, self.real["locations"]["archived_share"], delta=0.02)
+        per_tenant = {}
+        for tenant, _ in keys:
+            per_tenant[tenant] = per_tenant.get(tenant, 0) + 1
+        self.assertLessEqual(max(per_tenant.values()), 2000)
+        start = datetime.datetime.fromtimestamp(self.profile.window_start_ms / 1000, datetime.timezone.utc)
+        for r in rows[:300]:
+            self.assertTrue(r.text("created_at")[:10] >= start.strftime("%Y-%m-%d"))
+
+    def test_deletions_never_precede_their_creation(self):
+        created = {}
+        deletions = []
+        for r in generate_rows(_gen_patient_audit_row, self.N):
+            if r.event_type == "PatientCreation":
+                created[(r.text("metadata_tenantId"), r.text("patientCreated_patientId"))] = int(r["metadata_occurredAt"])
+            elif r.event_type == "PatientDeletion":
+                deletions.append(r)
+        pairs = [(int(d["metadata_occurredAt"]), created[key]) for d in deletions
+                 if (key := (d.text("metadata_tenantId"), d.text("patientDeleted_patientId"))) in created]
+        self.assertGreater(len(pairs), 100)
+        self.assertEqual(sum(1 for deleted, made in pairs if deleted < made), 0)
+        same_day = sum(1 for deleted, made in pairs if deleted - made <= DAY_MS) / len(pairs)
+        self.assertGreater(same_day, 0.4)     # the real median delay is zero days
+
+    def test_timestamps_stay_inside_the_profile_timeline(self):
+        lo, hi = self.profile.window_start_ms, self.profile.window_end_ms
+        for gen_fn in (_gen_patient_audit_row, _gen_activity_row, _gen_data_import_row, _gen_face_biometric_row):
+            for r in generate_rows(gen_fn, 1500):
+                self.assertTrue(lo <= int(r["metadata_occurredAt"]) <= hi, gen_fn.__name__)
+        self.assertEqual(datetime.datetime.fromtimestamp(lo / 1000, datetime.timezone.utc).strftime("%Y-%m-%d"),
+                         self.real["time"]["occurred_at_min"][:10])
+
+    def test_category_vocabularies_follow_the_profile(self):
+        creations = generate_rows(_gen_patient_audit_row, self.N, "PatientCreation")
+        sources = {r.text("patientCreated_source") for r in creations}
+        self.assertIn("registrar", sources)
+        self.assertNotIn("Registrar", sources)       # real casing is kept
+        registrar = sum(1 for r in creations if r.text("patientCreated_source") == "registrar") / len(creations)
+        self.assertAlmostEqual(registrar, self.real["categories"]["patient_creation_source"]["registrar"], delta=0.05)
+        updates = generate_rows(_gen_patient_audit_row, self.N, "PatientUpdate")
+        types = {r.text("patientUpdated_updatedDemographicType") for r in updates}
+        self.assertTrue({"Photo", "ReEnrollment", "Surname"} <= types)
+        self.assertFalse(any(t.startswith("<") for t in types), types)
+
+    def test_identifiers_use_oid_tags_and_some_are_empty(self):
+        reads = generate_rows(_gen_patient_audit_row, self.N, "PatientRead")
+        empty = sum(1 for r in reads if r["patientRead_identifiers"] == "[]")
+        self.assertGreater(empty, 0)
+        tagged = [r["patientRead_identifiers"] for r in reads if r["patientRead_identifiers"] != "[]"]
+        tags = self.real["shapes"]["identifier_tag"]
+        expected_oid = tags["oid"] / (tags["oid"] + tags["uuid"] + tags["other"])
+        pairs = sum(t.count("), (") + 1 for t in tagged)
+        self.assertAlmostEqual(sum(t.count("urn:oid:") for t in tagged) / pairs, expected_oid, delta=0.05)
+
+    def test_imports_are_almost_all_patient_not_found(self):
+        rows = generate_rows(_gen_data_import_row, 4000)
+        nf = sum(1 for r in rows if r.text("dataImportProcessingResult_result") == "patient-not-found") / len(rows)
+        self.assertAlmostEqual(nf, self.real["categories"]["data_import_result"]["patient-not-found"], delta=0.02)
+        null = sum(1 for r in rows if r.is_null("dataImportProcessingResult_patientId")) / len(rows)
+        self.assertGreater(null, 0.98)
+
+    def test_face_enrollments_have_clinician_and_null_sources(self):
+        rows = generate_rows(_gen_face_biometric_row, self.N, "Enrollment")
+        sources = {r.text("enrollment_source") if not r.is_null("enrollment_source") else None for r in rows}
+        self.assertTrue({"patient", "clinician", None} <= sources, sources)
+        self.assertTrue(any(r.is_null("enrollment_authenticatorId") for r in rows))
+
+    def test_idv_rows_use_the_profile_vocabulary(self):
+        rows = generate_rows(_gen_idv_row, 3000)
+        self.assertGreater(sum(1 for r in rows if r.text("env") == "sandbox") / len(rows), 0.95)
+
+
+class TestProfileEndDate(ProfileCase):
+    END_DATE = datetime.date(2025, 6, 30)
+
+    def test_timeline_ends_on_the_requested_day(self):
+        hi = self.profile.window_end_ms
+        self.assertEqual(datetime.datetime.fromtimestamp(hi / 1000, datetime.timezone.utc).strftime("%Y-%m-%d"),
+                         "2025-06-30")
+        for r in generate_rows(_gen_patient_audit_row, 3000):
+            self.assertLessEqual(int(r["metadata_occurredAt"]), hi)
+
+    def test_end_date_before_the_start_is_an_error(self):
+        clear_profile("tenant_")
+        with self.assertRaisesRegex(ProfileError, "not after its start"):
+            apply_profile(PROFILE_PATH, "tenant_", datetime.date(2023, 1, 1))
+        self.assertEqual(len(_TENANTS), 50)
 
 
 if __name__ == "__main__":
