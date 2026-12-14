@@ -324,8 +324,55 @@ _METADATA_COLS = (
 )
 
 
-def _metadata_vals(tenant_id, event_name, action_type, service, occurred_at, workflow_id=None):
-    """workflow_id None draws a fresh random workflow; pass '' or a shared id to control it."""
+# The source table of the real data that each (Bronze table, event type) corresponds to. Variants
+# with no counterpart (WorkflowStarted, photo events) are absent: profile mode leaves them as built in.
+_SOURCE_TABLE = {
+    ("patient_audit_events", "PatientCreation"): "patient_audit_creations",
+    ("patient_audit_events", "PatientDeletion"): "patient_audit_deletions",
+    ("patient_audit_events", "PatientRead"): "patient_audit_reads",
+    ("patient_audit_events", "PatientSearch"): "patient_audit_searches",
+    ("patient_audit_events", "PatientUpdate"): "patient_audit_updates",
+    ("patient_audit_events", "ConsentSaved"): "patient_audit_consent_saves",
+    ("activity_events", "Identification"): "activity_identifications",
+    ("activity_events", "Verification"): "activity_verifications",
+    ("activity_events", "PreEnrollIdentification"): "activity_pre_enroll_identifications",
+    ("activity_events", "DemographicIdentification"): "activity_demographic_identifications",
+    ("activity_events", "EmergencySearch"): "activity_emergency_searches",
+    ("activity_events", "PreDemographicsUpdateVerification"): "activity_pre_demographics_update_verifications",
+    ("face_biometric_events", "Enrollment"): "face_biometric_enrollments",
+    ("face_biometric_events", "Identification"): "face_biometric_identifications",
+    ("face_biometric_events", "Verification"): "face_biometric_verifications",
+    ("face_biometric_events", "Deletion"): "face_biometric_deletions",
+    ("face_biometric_events", "AnalysisResult"): "face_biometric_paravision_face_analyze_results",
+    ("configuration_audit_events", "ConfigurationSnapshot"): "configuration_audit",
+    ("data_import_events", "DataImportProcessingResult"): "data_import_processing_result",
+    ("hl7_outbound_events", "PhotoUpload"): "hl7_outbound_photo_uploads",
+}
+
+
+def source_table(bronze_table, event_type):
+    """The real-data table behind this event variant, or None when the profile has none."""
+    return _SOURCE_TABLE.get((bronze_table, event_type))
+
+
+def _metadata_vals(tenant_id, event_name, action_type, service, occurred_at, workflow_id=None, table=None):
+    """workflow_id None draws a fresh random workflow; pass '' or a shared id to control it.
+    `table` is the real-data table of the event (see source_table); in profile mode it supplies
+    the version, event name, service name and whether the actor is empty, as the real events have."""
+    if _active is not None and table is not None:
+        version, event_name, service, empty_actor = _active.message_metadata(table)
+        actor = "" if empty_actor else random.choice(_USERS)
+        return [
+            ch_str(version),
+            ch_str(_rand_uuid()),
+            ch_str(tenant_id),
+            ch_str(actor),
+            ch_str(event_name),
+            ch_str(action_type),
+            str(occurred_at),
+            ch_str(_rand_uuid() if workflow_id is None else workflow_id),
+            ch_str(service),
+        ]
     return [
         ch_str("1"),
         ch_str(_rand_uuid()),
@@ -337,6 +384,39 @@ def _metadata_vals(tenant_id, event_name, action_type, service, occurred_at, wor
         ch_str(_rand_uuid() if workflow_id is None else workflow_id),
         ch_str(service),
     ]
+
+
+_null_column_cache = {}
+
+
+def _null_column_indexes(table, columns):
+    """[(index in `columns`, rate)] of the columns of this variant that the real data leaves empty
+    at some rate. A column matches on its name without the variant prefix, ignoring case and
+    underscores (enrollment_createdAt <-> created_at)."""
+    key = (table, columns)
+    if key not in _null_column_cache:
+        rates = {c.replace("_", ""): r for c, r in _active.null_rates(table).items() if r > 0}
+        found = []
+        for i, col in enumerate(columns):
+            if i < len(_METADATA_COLS):
+                continue
+            bare = col.split("_", 1)[1] if "_" in col else col
+            rate = rates.get(bare.replace("_", "").lower())
+            if rate is not None:
+                found.append((i, rate))
+        _null_column_cache[key] = found
+    return _null_column_cache[key]
+
+
+def finish_row(bronze_table, event_type, columns, vals):
+    """The (event type, columns, "(v1, v2, ...)") a row generator returns. In profile mode the
+    columns the real data leaves empty are set to NULL at the real rate."""
+    table = source_table(bronze_table, event_type) if _active is not None else None
+    if table is not None:
+        for i, rate in _null_column_indexes(table, columns):
+            if random.random() < rate:
+                vals[i] = "NULL"
+    return event_type, columns, "(" + ", ".join(vals) + ")"
 
 
 def _match_score():
@@ -388,6 +468,7 @@ def apply_profile(data: dict, prefix: str, end_date=None):
     _LOCATION_TENANT[:] = [i for i, n in enumerate(profile.location_counts) for _ in range(n)]
     _TS_MIN_MS, _TS_MAX_MS = profile.window_start_ms, profile.window_end_ms
     _active = profile
+    _null_column_cache.clear()
     return profile
 
 
@@ -395,6 +476,7 @@ def clear_profile(prefix: str = "tenant_") -> None:
     """Back to the built-in 50 tenants (named with `prefix`), their locations and timeline."""
     global _active, _TS_MIN_MS, _TS_MAX_MS
     _active = None
+    _null_column_cache.clear()
     set_tenant_prefix(prefix)
     _LOCATIONS[:] = _LEGACY_LOCATIONS
     _LOCATION_TENANT.clear()

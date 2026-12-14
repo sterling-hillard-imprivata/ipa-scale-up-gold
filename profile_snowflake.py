@@ -11,7 +11,7 @@ service account / base64 / other) unless the value is in _KEEP_LABELS. Check the
 committing it.
 
 Usage:
-    python profile_snowflake.py --tables-dir ../snowflake_tables --output snowflake_profile.json
+    python profile_snowflake.py --tables-dir ../snowflake_tables_int --output snowflake_profile.json
 
 Needs the `duckdb` command-line binary on PATH. Each query is a separate duckdb process, so
 memory stays bounded by --memory-limit; the 1.5 GB face_biometric_enrollments.csv is scanned
@@ -21,6 +21,7 @@ a handful of times, the whole run takes several minutes.
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -33,6 +34,29 @@ _KEEP_LABELS = (
     "Data import", "Kiosk", "kiosk", "registrar", "Registrar", "ID proofing", "Automation",
     "Hl7 outbound service", "patient", "clinician",
 )
+
+# Source table of each generated event variant whose message metadata (version, event name, service
+# name, actor) and nullable columns the generator reproduces.
+_METADATA_TABLES = (
+    "patient_audit_creations", "patient_audit_deletions", "patient_audit_reads", "patient_audit_searches",
+    "patient_audit_updates", "patient_audit_consent_saves", "activity_identifications",
+    "activity_verifications", "activity_pre_enroll_identifications", "activity_demographic_identifications",
+    "activity_emergency_searches", "activity_pre_demographics_update_verifications",
+    "face_biometric_enrollments", "face_biometric_identifications", "face_biometric_verifications",
+    "face_biometric_deletions", "face_biometric_paravision_face_analyze_results", "configuration_audit",
+    "data_import_processing_result", "hl7_outbound_photo_uploads",
+)
+
+# Columns that are never keys the views join on and that the real data leaves empty some of the
+# time; a table's rate is recorded for each of these it has. Columns whose empty share is already
+# part of a category vocabulary (DELETED_BY is, as '<null>') are left out, or the rate would apply twice.
+_NULLABLE_COLUMNS = (
+    "CREATED_BY", "CREATED_AT", "READ_BY", "READ_AT", "SEARCHED_BY", "SEARCHED_AT", "DELETED_AT",
+    "UPDATED_BY", "UPDATED_AT", "OLD_VALUE", "NEW_VALUE", "CONSENT_ID",
+)
+
+# Service names are product vocabulary; anything that is not a plain lower-case token is dropped.
+_SERVICE_NAME = "'^[a-z][a-z0-9_-]{2,40}$'"
 
 _UUID = "'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'"
 
@@ -100,6 +124,55 @@ def null_rate(col):
     return f"avg(({col} IS NULL OR {col} = '')::int)"
 
 
+def message_metadata(d, table):
+    """The (version, event name, service name) combinations of `table`, most common first, and how
+    often the actor is empty. Only plain lower-case service names are kept."""
+    src = d.csv(table)
+    rows = d.q(f"SELECT VERSION v, EVENT_NAME e, SERVICE_NAME s, count(*) n FROM {src} "
+               f"WHERE regexp_matches(SERVICE_NAME, {_SERVICE_NAME}) GROUP BY ALL ORDER BY n DESC LIMIT 12")
+    if not rows:
+        sys.exit(f"ERROR: {table} has no row with a plain service name; the metadata profile would be empty")
+    total = sum(r["n"] for r in rows)
+    return {
+        "combos": [[r["v"], r["e"], r["s"], round(r["n"] / total, 6)] for r in rows],
+        "actor_user_id_null": round(d.one(f"SELECT {null_rate('ACTOR_USER_ID')} v FROM {src}")["v"], 5),
+    }
+
+
+def nullable_column_rates(d, table):
+    """{column (lower case): share of rows where it is empty} for the _NULLABLE_COLUMNS `table` has."""
+    present = {r["column_name"] for r in d.q(f"DESCRIBE SELECT * FROM {d.csv(table)}")}
+    cols = [c for c in _NULLABLE_COLUMNS if c in present]
+    if not cols:
+        return {}
+    sel = ", ".join(f"{null_rate(c)} AS {c.lower()}" for c in cols)
+    return {k: round(v, 5) for k, v in d.one(f"SELECT {sel} FROM {d.csv(table)}").items()}
+
+
+def analysis_metadata_documents(d, limit=6):
+    """{compact JSON: share} of the model-configuration documents on face analysis results.
+    The documents hold model names, versions and scoring parameters only; a document with a
+    non-string value (the loader's Map(String, String) cannot hold it) or anything that looks
+    like an id or an email stops the run rather than reaching the profile."""
+    rows = d.q(f"SELECT METADATA m, count(*) n FROM {d.csv('face_biometric_paravision_face_analyze_results')} "
+               f"WHERE METADATA IS NOT NULL AND METADATA <> '' GROUP BY 1 ORDER BY 2 DESC LIMIT {limit * 3}")
+    kept = {}
+    for r in rows:
+        doc = json.loads(r["m"])
+        if not isinstance(doc, dict) or not all(isinstance(v, str) for v in doc.values()):
+            continue
+        text = json.dumps(doc, sort_keys=True, separators=(",", ":"))
+        if "@" in text or re.search(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-", text):
+            sys.exit("ERROR: a face analysis metadata document contains an id or an email; refusing to profile it")
+        kept[text] = r["n"]
+        if len(kept) == limit:
+            break
+    if not kept:
+        sys.exit("ERROR: no face analysis metadata document with only string values was found")
+    total = sum(kept.values())
+    return {text: round(n / total, 6) for text, n in kept.items()}
+
+
 def profile(d):
     out = {"profile_version": PROFILE_VERSION, "source": "snowflake integration extracts"}
 
@@ -162,7 +235,14 @@ def profile(d):
             cols["null_source"] = "SOURCE"
         sel = ", ".join(f"{null_rate(c)} AS {k}" for k, c in cols.items())
         rates[t] = {k: round(v, 5) for k, v in d.one(f"SELECT {sel} FROM {d.csv(t)}").items()}
+    for t in ("face_biometric_identifications", "face_biometric_verifications", "face_biometric_deletions"):
+        rates[t] = {"empty_workflow": round(d.one(
+            f"SELECT {null_rate('WORKFLOW_ID')} v FROM {d.csv(t)}")["v"], 5)}
     out["rates"] = rates
+
+    # -- message metadata and nullable columns per source table ----------------------------------
+    out["metadata"] = {t: message_metadata(d, t) for t in _METADATA_TABLES}
+    out["null_rates"] = {t: nullable_column_rates(d, t) for t in _METADATA_TABLES}
 
     # -- categorical vocabularies ----------------------------------------------------------------
     out["categories"] = {
@@ -190,6 +270,7 @@ def profile(d):
         "idv_template_type": d.dist("TEMPLATE_TYPE", "id_proofing_inquiries", limit=15),
         "idv_status": d.dist("STATUS", "id_proofing_inquiries", limit=5),
         "idv_vendor_environment": d.dist("VENDOR_ENVIRONMENT", "id_proofing_inquiries", limit=5),
+        "face_analysis_metadata": analysis_metadata_documents(d),
     }
 
     # -- shapes ----------------------------------------------------------------------------------

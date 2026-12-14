@@ -44,6 +44,11 @@
    "patient-not-found": 0.988302,
    "photo-not-found": 0.005156
   },
+  "face_analysis_metadata": {
+   "{\"ActiveEmbeddingSize\":\"1025\",\"AgesV2ModelName\":\"\",\"AgesV2ModelSdkVersion\":\"\",\"AgesV2ModelVersion\":\"\",\"AppVersion\":\"7.4.0\",\"AttributesModelName\":\"attributes\",\"AttributesModelVersion\":\"v2.0.0\",\"AttributesSdkVersion\":\"2.0.0\",\"DeepfakeModelName\":\"\",\"DeepfakeModelVersion\":\"\",\"DeepfakeSdkVersion\":\"\",\"EngineName\":\"\",\"EnhancedScoringParameters\":\"{\\\"Weight\\\":2.35,\\\"Bias\\\":-0.5,\\\"Sizes\\\":[257,513,1025]}\",\"Liveness2DModelName\":\"\",\"Liveness2DModelVersion\":\"\",\"Liveness2DSdkVersion\":\"\",\"RecognitionModelName\":\"precision-plus\",\"RecognitionModelVersion\":\"v1.0.0\",\"RecognitionSdkVersion\":\"9.0.1\",\"StandardScoringParameters\":\"{\\\"Weight\\\":2.2,\\\"Bias\\\":-5.35,\\\"Sizes\\\":[266,512,1024]}\"}": 0.654844,
+   "{\"ActiveEmbeddingSize\":\"1025\",\"AgesV2ModelName\":\"\",\"AgesV2ModelSdkVersion\":\"\",\"AgesV2ModelVersion\":\"\",\"AppVersion\":\"8.1.0\",\"AttributesModelName\":\"attributes\",\"AttributesModelVersion\":\"2.0.1\",\"AttributesSdkVersion\":\"10.1.0\",\"DeepfakeModelName\":\"\",\"DeepfakeModelVersion\":\"\",\"DeepfakeSdkVersion\":\"\",\"EngineName\":\"\",\"EnhancedScoringParameters\":\"{\\\"Weight\\\":2.35,\\\"Bias\\\":-0.5,\\\"Sizes\\\":[257,513,1025]}\",\"Liveness2DModelName\":\"liveness2d\",\"Liveness2DModelVersion\":\"2.4.0\",\"Liveness2DSdkVersion\":\"10.1.0\",\"RecognitionModelName\":\"precision-plus\",\"RecognitionModelVersion\":\"v1.1.0\",\"RecognitionSdkVersion\":\"10.1.0\",\"StandardScoringParameters\":\"{\\\"Weight\\\":2.2,\\\"Bias\\\":-5.35,\\\"Sizes\\\":[256,512,1024]}\"}": 0.343938,
+   "{\"ActiveEmbeddingSize\":\"1025\",\"AgesV2ModelName\":\"\",\"AgesV2ModelVersion\":\"\",\"AgesV2SdkVersion\":\"\",\"AppVersion\":\"7.4.0\",\"AttributesModelName\":\"attributes\",\"AttributesModelVersion\":\"v2.0.0\",\"AttributesSdkVersion\":\"2.0.0\",\"DeepfakeModelName\":\"\",\"DeepfakeModelVersion\":\"\",\"DeepfakeSdkVersion\":\"\",\"EngineName\":\"\",\"EnhancedScoringParameters\":\"{\\\"Weight\\\":2.35,\\\"Bias\\\":-0.5,\\\"Sizes\\\":[257,513,1025]}\",\"Liveness2DModelName\":\"\",\"Liveness2DModelVersion\":\"\",\"Liveness2DSdkVersion\":\"\",\"RecognitionModelName\":\"precision-plus\",\"RecognitionModelVersion\":\"v1.0.0\",\"RecognitionSdkVersion\":\"9.0.1\",\"StandardScoringParameters\":\"{\\\"Weight\\\":2.2,\\\"Bias\\\":-5.35,\\\"Sizes\\\":[256,512,1024]}\"}": 0.001218
+  },
   "face_enrollment_source": {
    "<null>": 0.084574,
    "clinician": 0.22613,
@@ -153,24 +158,24 @@
    "Unknown": 0.056992
   },
   "patient_update_is_encrypted": {
-   "False": 0.446379,
-   "True": 0.553621
+   "False": 0.445837,
+   "True": 0.554163
   },
   "patient_update_type": {
-   "<oid>": 0.082426,
-   "<uuid>": 0.114837,
-   "DOB": 0.116577,
-   "Email Address": 0.075008,
-   "EmailAddresses": 0.001049,
-   "GivenNames": 0.198903,
-   "Phone Number": 0.078639,
-   "PhoneNumbers": 0.000978,
-   "Photo": 0.020333,
-   "Race": 0.029834,
-   "ReEnrollment": 0.031589,
-   "Sex": 0.050676,
-   "Surname": 0.199044,
-   "photo": 0.000106
+   "<oid>": 0.082375,
+   "<uuid>": 0.114421,
+   "DOB": 0.116467,
+   "Email Address": 0.075157,
+   "EmailAddresses": 0.001043,
+   "GivenNames": 0.199028,
+   "Phone Number": 0.078789,
+   "PhoneNumbers": 0.000973,
+   "Photo": 0.020329,
+   "Race": 0.029789,
+   "ReEnrollment": 0.0316,
+   "Sex": 0.05075,
+   "Surname": 0.199173,
+   "photo": 0.000105
   },
   "pre_enroll_source": {
    "<null>": 0.008343,
@@ -199,7 +204,7 @@
   ]
  },
  "enrollment_licenses": {
-  "deleted_share": 0.4642,
+  "deleted_share": 0.4637,
   "license_days_quantiles": [
    365.0,
    365.0,
@@ -215,11 +220,11 @@
    "Verification": 0.13197998167336294
   },
   "patient_audit_events": {
-   "PatientCreation": 0.17695261170300744,
-   "PatientDeletion": 0.2589862283741309,
-   "PatientRead": 0.36710695026193835,
-   "PatientSearch": 0.13849076707581662,
-   "PatientUpdate": 0.05846344258510674
+   "PatientCreation": 0.17689675498835805,
+   "PatientDeletion": 0.25890447699608005,
+   "PatientRead": 0.3669910695864894,
+   "PatientSearch": 0.1384470511951428,
+   "PatientUpdate": 0.05876064723392967
   }
  },
  "face_biometric": {
@@ -253,6 +258,386 @@
   ],
   "tenants_with_locations": 130
  },
+ "metadata": {
+  "activity_demographic_identifications": {
+   "actor_user_id_null": 1.0,
+   "combos": [
+    [
+     "1.0.0",
+     "Activity",
+     "psproviderweb",
+     1.0
+    ]
+   ]
+  },
+  "activity_emergency_searches": {
+   "actor_user_id_null": 1.0,
+   "combos": [
+    [
+     "1.0.0",
+     "Activity",
+     "psproviderweb",
+     1.0
+    ]
+   ]
+  },
+  "activity_identifications": {
+   "actor_user_id_null": 1.0,
+   "combos": [
+    [
+     "1.0.0",
+     "Activity",
+     "psproviderweb",
+     0.942822
+    ],
+    [
+     "1.0.0",
+     "Activity",
+     "pakioskwebsvc",
+     0.057178
+    ]
+   ]
+  },
+  "activity_pre_demographics_update_verifications": {
+   "actor_user_id_null": 1.0,
+   "combos": [
+    [
+     "1.0.0",
+     "Activity",
+     "psproviderweb",
+     1.0
+    ]
+   ]
+  },
+  "activity_pre_enroll_identifications": {
+   "actor_user_id_null": 1.0,
+   "combos": [
+    [
+     "1.0.0",
+     "Activity",
+     "psproviderweb",
+     0.880305
+    ],
+    [
+     "1.0.0",
+     "Activity",
+     "papatientwebsvc",
+     0.10238
+    ],
+    [
+     "1.0.0",
+     "Activity",
+     "padataimport",
+     0.017315
+    ]
+   ]
+  },
+  "activity_verifications": {
+   "actor_user_id_null": 1.0,
+   "combos": [
+    [
+     "1.0.0",
+     "Activity",
+     "psproviderweb",
+     0.978391
+    ],
+    [
+     "1.0.0",
+     "Activity",
+     "papatientwebsvc",
+     0.021609
+    ]
+   ]
+  },
+  "configuration_audit": {
+   "actor_user_id_null": 1.0,
+   "combos": [
+    [
+     "1.0.0",
+     "ConfigurationAudit",
+     "psfhir",
+     0.427489
+    ],
+    [
+     "1.0.0",
+     "ConfigurationAudit",
+     "pshl7outbound",
+     0.255453
+    ],
+    [
+     "1.0.0",
+     "ConfigurationAudit",
+     "padataimport",
+     0.207321
+    ],
+    [
+     "1.0.0",
+     "ConfigurationAudit",
+     "papatientwebsvc",
+     0.095018
+    ],
+    [
+     "1.0.0",
+     "ConfigurationAudit",
+     "psadminui",
+     0.014719
+    ]
+   ]
+  },
+  "data_import_processing_result": {
+   "actor_user_id_null": 1.0,
+   "combos": [
+    [
+     "1.0.0",
+     "DataImport",
+     "padataimport",
+     1.0
+    ]
+   ]
+  },
+  "face_biometric_deletions": {
+   "actor_user_id_null": 1.0,
+   "combos": [
+    [
+     "2.0.0",
+     "FaceBiometric",
+     "psfacebiometric",
+     1.0
+    ]
+   ]
+  },
+  "face_biometric_enrollments": {
+   "actor_user_id_null": 1.0,
+   "combos": [
+    [
+     "2.0.0",
+     "FaceBiometric",
+     "psfacebiometric",
+     0.959119
+    ],
+    [
+     "1.0.0",
+     "FaceBiometric",
+     "psfacebiometric",
+     0.040881
+    ]
+   ]
+  },
+  "face_biometric_identifications": {
+   "actor_user_id_null": 1.0,
+   "combos": [
+    [
+     "2.0.0",
+     "FaceBiometric",
+     "psfacebiometric",
+     0.906339
+    ],
+    [
+     "1.0.0",
+     "FaceBiometric",
+     "psfacebiometric",
+     0.093661
+    ]
+   ]
+  },
+  "face_biometric_paravision_face_analyze_results": {
+   "actor_user_id_null": 1.0,
+   "combos": [
+    [
+     "2.0.0",
+     "FaceBiometric",
+     "psfacebiometric",
+     0.943746
+    ],
+    [
+     "1.0.0",
+     "FaceBiometric",
+     "psfacebiometric",
+     0.056254
+    ]
+   ]
+  },
+  "face_biometric_verifications": {
+   "actor_user_id_null": 1.0,
+   "combos": [
+    [
+     "2.0.0",
+     "FaceBiometric",
+     "psfacebiometric",
+     0.950676
+    ],
+    [
+     "1.0.0",
+     "FaceBiometric",
+     "psfacebiometric",
+     0.049324
+    ]
+   ]
+  },
+  "hl7_outbound_photo_uploads": {
+   "actor_user_id_null": 1.0,
+   "combos": [
+    [
+     "1.0.0",
+     "Hl7Outbound",
+     "pshl7outbound",
+     1.0
+    ]
+   ]
+  },
+  "patient_audit_consent_saves": {
+   "actor_user_id_null": 1.0,
+   "combos": [
+    [
+     "1.0.0",
+     "PatientAudit",
+     "pspatient",
+     1.0
+    ]
+   ]
+  },
+  "patient_audit_creations": {
+   "actor_user_id_null": 1.0,
+   "combos": [
+    [
+     "1.0.0",
+     "PatientAudit",
+     "pspatient",
+     1.0
+    ]
+   ]
+  },
+  "patient_audit_deletions": {
+   "actor_user_id_null": 1.0,
+   "combos": [
+    [
+     "1.0.0",
+     "PatientAudit",
+     "pspatient",
+     0.817815
+    ],
+    [
+     "2.0.0",
+     "PatientAudit",
+     "psdwhmgmt",
+     0.182185
+    ]
+   ]
+  },
+  "patient_audit_reads": {
+   "actor_user_id_null": 1.0,
+   "combos": [
+    [
+     "1.0.0",
+     "PatientAudit",
+     "pspatient",
+     1.0
+    ]
+   ]
+  },
+  "patient_audit_searches": {
+   "actor_user_id_null": 1.0,
+   "combos": [
+    [
+     "1.0.0",
+     "PatientAudit",
+     "pspatient",
+     1.0
+    ]
+   ]
+  },
+  "patient_audit_updates": {
+   "actor_user_id_null": 1.0,
+   "combos": [
+    [
+     "1.0.0",
+     "PatientAudit",
+     "pspatient",
+     0.947966
+    ],
+    [
+     "1.0.0",
+     "PatientAudit",
+     "psproviderweb",
+     0.052034
+    ]
+   ]
+  }
+ },
+ "null_rates": {
+  "activity_demographic_identifications": {
+   "created_at": 0.0,
+   "created_by": 0.0
+  },
+  "activity_emergency_searches": {
+   "created_at": 0.0,
+   "created_by": 0.0
+  },
+  "activity_identifications": {
+   "created_at": 0.0,
+   "created_by": 0.0
+  },
+  "activity_pre_demographics_update_verifications": {
+   "created_at": 0.0,
+   "created_by": 0.0
+  },
+  "activity_pre_enroll_identifications": {
+   "created_at": 0.0,
+   "created_by": 0.0
+  },
+  "activity_verifications": {
+   "created_at": 0.0,
+   "created_by": 0.0002
+  },
+  "configuration_audit": {},
+  "data_import_processing_result": {},
+  "face_biometric_deletions": {
+   "created_at": 1.0,
+   "created_by": 1.0
+  },
+  "face_biometric_enrollments": {
+   "created_at": 0.31021,
+   "created_by": 0.22564
+  },
+  "face_biometric_identifications": {
+   "created_at": 0.08491,
+   "created_by": 0.08491
+  },
+  "face_biometric_paravision_face_analyze_results": {},
+  "face_biometric_verifications": {
+   "created_at": 0.58082,
+   "created_by": 0.58082
+  },
+  "hl7_outbound_photo_uploads": {
+   "created_by": 0.0
+  },
+  "patient_audit_consent_saves": {
+   "consent_id": 0.0,
+   "created_at": 0.0,
+   "created_by": 0.0
+  },
+  "patient_audit_creations": {
+   "consent_id": 0.99775,
+   "created_at": 0.0,
+   "created_by": 0.0
+  },
+  "patient_audit_deletions": {
+   "deleted_at": 0.96226
+  },
+  "patient_audit_reads": {
+   "read_at": 0.27131,
+   "read_by": 0.06623
+  },
+  "patient_audit_searches": {
+   "searched_at": 0.49379,
+   "searched_by": 0.28214
+  },
+  "patient_audit_updates": {
+   "new_value": 0.20385,
+   "old_value": 0.20133,
+   "updated_by": 0.0
+  }
+ },
  "profile_version": 1,
  "rates": {
   "activity_demographic_identifications": {
@@ -283,9 +668,18 @@
   "data_import_processing_result": {
    "empty_workflow": 0.0
   },
+  "face_biometric_deletions": {
+   "empty_workflow": 0.44617
+  },
   "face_biometric_enrollments": {
    "empty_workflow": 0.15519,
    "null_source": 0.08457
+  },
+  "face_biometric_identifications": {
+   "empty_workflow": 0.05989
+  },
+  "face_biometric_verifications": {
+   "empty_workflow": 0.02473
   },
   "patient_audit_creations": {
    "empty_workflow": 0.06075,
@@ -306,7 +700,7 @@
   },
   "patient_audit_updates": {
    "empty_workflow": 6e-05,
-   "null_location": 0.99736
+   "null_location": 0.99737
   }
  },
  "rows": {
@@ -316,7 +710,7 @@
   "activity_pre_enroll_identifications": 461096,
   "activity_verifications": 93620,
   "data_import_processing_result": 1228820,
-  "enrollment_licenses": 933971,
+  "enrollment_licenses": 937354,
   "face_biometric_enrollments": 1028401,
   "id_proofing_inquiries": 105325,
   "location": 140044,
@@ -324,7 +718,7 @@
   "patient_audit_deletions": 878437,
   "patient_audit_reads": 1245164,
   "patient_audit_searches": 469737,
-  "patient_audit_updates": 198298
+  "patient_audit_updates": 199369
  },
  "shapes": {
   "creation_dob_year": {
@@ -440,10 +834,10 @@
   ],
   "deletion_has_creation": 0.9829,
   "patients_inactive_over_months": {
-   "12": 0.6421,
-   "24": 0.1785,
+   "12": 0.6441,
+   "24": 0.1816,
    "36": 0.0,
-   "6": 0.7955
+   "6": 0.7986
   },
   "read_has_creation": 0.9895
  },

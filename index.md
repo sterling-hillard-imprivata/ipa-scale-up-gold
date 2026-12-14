@@ -29,7 +29,7 @@ skew, timelines, null rates and vocabularies.
 
 ```
 # 1. (re)build the profile from the downloaded Snowflake CSV extracts; needs the duckdb CLI, ~1 min
-python3 -I profile_snowflake.py --tables-dir ../snowflake_tables --output snowflake_profile.json \
+python3 -I profile_snowflake.py --tables-dir ../snowflake_tables_int --output snowflake_profile.json \
     --memory-limit 2GB --threads 3
 
 # 2. generate with it
@@ -59,6 +59,15 @@ Modelled:
   `registrar` dominant, sex, race, assurance, deleted-by, update types incl. `Photo` and
   `ReEnrollment`, face enrollment source, import results, ID-proofing templates and status);
   identifier, match and demographic-type shapes.
+- Message metadata per source table: the real `version`, `eventName` (the category, e.g.
+  `PatientAudit`, not the action type), `serviceName` (e.g. `pspatient`, `psfacebiometric`) and
+  the always-empty `actorUserId`. Variants with no real counterpart (`WorkflowStarted`, photo
+  events) keep the built-in values.
+- Nullable columns left empty at their real rate (`created_by`, `created_at`, `read_at`,
+  `searched_by`/`searched_at`, `deleted_at`, `old_value`/`new_value`, `consent_id`, per source
+  table), and the empty-workflow rate of face identifications, verifications and deletions.
+- Face analysis results carry one of the real model-configuration documents (model names,
+  versions, scoring parameters) in `analysisResult_metadata`, not `{}`.
 - `locations`: the 130 heaviest tenants own locations, 93% archived, counts per tenant follow the
   real quantiles but are capped at 2,000 per tenant (the real maximum is over 100,000 for one
   tenant), so the table has about 19,500 rows, not 140,000.

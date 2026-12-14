@@ -41,7 +41,19 @@ _EMPTY_WORKFLOW_TABLES = (
     "patient_audit_creations", "patient_audit_deletions", "patient_audit_reads",
     "patient_audit_searches", "patient_audit_updates", "activity_pre_enroll_identifications",
     "activity_identifications", "activity_verifications", "activity_demographic_identifications",
-    "activity_emergency_searches", "face_biometric_enrollments",
+    "activity_emergency_searches", "face_biometric_enrollments", "face_biometric_identifications",
+    "face_biometric_verifications", "face_biometric_deletions",
+)
+# Source tables whose message metadata (version, event name, service name, actor) and nullable
+# columns the generator reads. Kept in step with _METADATA_TABLES in profile_snowflake.py.
+METADATA_TABLES = (
+    "patient_audit_creations", "patient_audit_deletions", "patient_audit_reads", "patient_audit_searches",
+    "patient_audit_updates", "patient_audit_consent_saves", "activity_identifications",
+    "activity_verifications", "activity_pre_enroll_identifications", "activity_demographic_identifications",
+    "activity_emergency_searches", "activity_pre_demographics_update_verifications",
+    "face_biometric_enrollments", "face_biometric_identifications", "face_biometric_verifications",
+    "face_biometric_deletions", "face_biometric_paravision_face_analyze_results", "configuration_audit",
+    "data_import_processing_result", "hl7_outbound_photo_uploads",
 )
 _NULL_LOCATION_TABLES = (
     "patient_audit_creations", "patient_audit_deletions", "patient_audit_reads",
@@ -54,7 +66,7 @@ _CATEGORIES = (
     "patient_creation_assurance", "patient_deletion_deleted_by", "identification_source",
     "verification_source", "pre_enroll_source", "patient_update_type",
     "patient_update_is_encrypted", "face_enrollment_source", "data_import_result",
-    "idv_template_type", "idv_status", "idv_vendor_environment",
+    "idv_template_type", "idv_status", "idv_vendor_environment", "face_analysis_metadata",
 )
 _SHAPES = (
     "identifiers_count", "identifier_value", "identifier_tag", "identification_matches_count",
@@ -105,6 +117,8 @@ def load_profile(path):
                  for f in ("tenants", "top_shares", "tail_share")]
     required += [f"rates.{t}.empty_workflow" for t in _EMPTY_WORKFLOW_TABLES]
     required += [f"rates.{t}.null_location" for t in _NULL_LOCATION_TABLES]
+    required += [f"metadata.{t}.{f}" for t in METADATA_TABLES for f in ("combos", "actor_user_id_null")]
+    required += [f"null_rates.{t}" for t in METADATA_TABLES]
     required += [f"categories.{c}" for c in _CATEGORIES]
     required += [f"shapes.{s}" for s in _SHAPES]
     for dotted in required:
@@ -115,6 +129,23 @@ def load_profile(path):
         if not isinstance(dist, dict) or not dist or not all(isinstance(v, (int, float)) and v >= 0 for v in dist.values()) \
                 or sum(dist.values()) <= 0:
             raise ProfileError(f"profile {path}: '{name}' must be a non-empty {{label: share}} mapping with positive total")
+    for t in METADATA_TABLES:
+        combos = data["metadata"][t]["combos"]
+        if not isinstance(combos, list) or not combos or not all(
+                isinstance(c, list) and len(c) == 4 and all(isinstance(x, str) for x in c[:3])
+                and isinstance(c[3], (int, float)) and c[3] > 0 for c in combos):
+            raise ProfileError(f"profile {path}: 'metadata.{t}.combos' must be a non-empty list of "
+                               "[version, event name, service name, share]")
+        rates = data["null_rates"][t]
+        if not isinstance(rates, dict) or not all(isinstance(v, (int, float)) and 0 <= v <= 1 for v in rates.values()):
+            raise ProfileError(f"profile {path}: 'null_rates.{t}' must map column names to rates between 0 and 1")
+    for doc in _get(data, "categories.face_analysis_metadata", path):
+        try:
+            ok = isinstance(json.loads(doc), dict)
+        except json.JSONDecodeError:
+            ok = False
+        if not ok:
+            raise ProfileError(f"profile {path}: 'categories.face_analysis_metadata' labels must be JSON objects")
     if len(_get(data, "structure.deletion_delay_days_quantiles", path)) != len(_DELETION_DELAY_PS):
         raise ProfileError(f"profile {path}: 'structure.deletion_delay_days_quantiles' must have "
                            f"{len(_DELETION_DELAY_PS)} values")
@@ -186,6 +217,10 @@ class Profile:
         self._build_locations()
         self.categories = {c: Weighted(data["categories"][c]) for c in _CATEGORIES}
         self.shapes = {s: Weighted(data["shapes"][s]) for s in _SHAPES}
+        self._combo_pickers = {
+            t: Weighted({str(i): c[3] for i, c in enumerate(data["metadata"][t]["combos"])})
+            for t in METADATA_TABLES}
+        self._analysis_documents = {label: json.loads(label) for label in data["categories"]["face_analysis_metadata"]}
         # Identifier tag/value classes for an identifier that exists ('none' means no identifier).
         self.identifier_parts = {}
         for name in ("identifier_tag", "identifier_value"):
@@ -300,6 +335,22 @@ class Profile:
 
     def empty_workflow_rate(self, table):
         return self.data["rates"][table]["empty_workflow"]
+
+    # -- message metadata, nullable columns, face analysis documents -----------------------------
+
+    def message_metadata(self, table):
+        """(version, event name, service name, actor is empty) for one event of source `table`."""
+        entry = self.data["metadata"][table]
+        version, event_name, service, _ = entry["combos"][int(self._combo_pickers[table].pick())]
+        return version, event_name, service, random.random() < entry["actor_user_id_null"]
+
+    def null_rates(self, table):
+        """{column (lower case, as in the source table): share of rows where it is empty}."""
+        return self.data["null_rates"][table]
+
+    def analysis_metadata(self):
+        """The model-configuration document of one face analysis result, as {key: value}."""
+        return self._analysis_documents[self.categories["face_analysis_metadata"].pick()]
 
     # -- vocabularies ----------------------------------------------------------------------------
 

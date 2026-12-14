@@ -17,6 +17,7 @@ migrations are referred to by number; the views they define are:
     00053  entitlements_usage              counts those inquiries by template type
 """
 
+import ast
 import csv
 import datetime
 import gzip
@@ -1053,6 +1054,64 @@ class TestProfileShape(ProfileCase):
         sources = {r.text("enrollment_source") if not r.is_null("enrollment_source") else None for r in rows}
         self.assertTrue({"patient", "clinician", None} <= sources, sources)
         self.assertTrue(any(r.is_null("enrollment_authenticatorId") for r in rows))
+
+    def test_message_metadata_follows_the_real_events(self):
+        for gen_fn, event_type, table in (
+                (_gen_patient_audit_row, "PatientCreation", "patient_audit_creations"),
+                (_gen_activity_row, "Verification", "activity_verifications"),
+                (_gen_face_biometric_row, "Enrollment", "face_biometric_enrollments")):
+            rows = generate_rows(gen_fn, 4000, event_type)
+            real = self.real["metadata"][table]
+            allowed = {(c[0], c[1], c[2]) for c in real["combos"]}
+            seen = {(r.text("metadata_version"), r.text("metadata_eventName"), r.text("metadata_serviceName"))
+                    for r in rows}
+            self.assertTrue(seen <= allowed, (table, seen - allowed))
+            self.assertNotIn(("1", event_type, "patient-audit-service"), seen)
+            self.assertTrue(all(r.text("metadata_actionType") == event_type for r in rows))
+            empty_actor = sum(1 for r in rows if r.text("metadata_actorUserId") == "") / len(rows)
+            self.assertAlmostEqual(empty_actor, real["actor_user_id_null"], delta=0.03, msg=table)
+
+    def test_variants_without_a_real_counterpart_keep_the_built_in_metadata(self):
+        rows = generate_rows(_gen_activity_row, 3000, "WorkflowStarted")
+        self.assertTrue(rows)
+        self.assertEqual({r.text("metadata_version") for r in rows}, {"1"})
+        self.assertEqual({r.text("metadata_serviceName") for r in rows}, {"activity-service"})
+
+    def test_nullable_columns_are_empty_at_the_real_rates(self):
+        for gen_fn, event_type, table, column, bronze in (
+                (_gen_face_biometric_row, "Deletion", "face_biometric_deletions", "created_by", "deletion_createdBy"),
+                (_gen_face_biometric_row, "Verification", "face_biometric_verifications", "created_at",
+                 "verification_createdAt"),
+                (_gen_patient_audit_row, "PatientSearch", "patient_audit_searches", "searched_at",
+                 "patientSearched_searchedAt"),
+                (_gen_patient_audit_row, "PatientUpdate", "patient_audit_updates", "old_value",
+                 "patientUpdated_oldValue")):
+            rows = generate_rows(gen_fn, self.N * 2, event_type)
+            real = self.real["null_rates"][table][column]
+            got = sum(1 for r in rows if r.is_null(bronze)) / len(rows)
+            self.assertAlmostEqual(got, real, delta=0.04, msg=f"{table}.{column}")
+
+    def test_keys_the_views_join_on_are_never_nulled(self):
+        rows = generate_rows(_gen_patient_audit_row, self.N, "PatientCreation")
+        for col in ("metadata_eventId", "metadata_tenantId", "patientCreated_patientId"):
+            self.assertFalse(any(r.is_null(col) for r in rows), col)
+
+    def test_face_workflows_are_empty_at_each_tables_real_rate(self):
+        rows = generate_rows(_gen_face_biometric_row, self.N * 2, "Deletion")
+        empty = sum(1 for r in rows if r.text("metadata_workflowId") == "") / len(rows)
+        self.assertAlmostEqual(empty, self.real["rates"]["face_biometric_deletions"]["empty_workflow"], delta=0.04)
+
+    def test_face_analysis_results_carry_a_real_model_document(self):
+        rows = generate_rows(_gen_face_biometric_row, self.N, "AnalysisResult")
+        self.assertTrue(rows)
+        documents = [json.loads(label) for label in self.real["categories"]["face_analysis_metadata"]]
+        for r in rows[:200]:
+            self.assertIn(ast.literal_eval(r["analysisResult_metadata"]), documents)
+
+    def test_metadata_table_lists_agree_between_builder_and_generator(self):
+        import profile_snowflake
+        from ipa_profile import METADATA_TABLES
+        self.assertEqual(tuple(profile_snowflake._METADATA_TABLES), tuple(METADATA_TABLES))
 
     def test_idv_rows_use_the_profile_vocabulary(self):
         rows = generate_rows(_gen_idv_row, 3000)

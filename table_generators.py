@@ -20,7 +20,8 @@ from generator_common import (
     _arr_id_tuples, _arr_s, _authenticator_of, _catalog_of, _deletion_ts, _derived_uuid,
     _location_of, _map_ss, _match_score, _maybe_empty_workflow, _metadata_vals, _ms_to_iso, _near,
     _patient_of, _pick_entity, _rand_date, _rand_identifiers, _rand_uuid, _tenant_of, _user_of,
-    _workflow_of, ch_str, rand_ts, rand_ts_after, sql_bool, sql_float, sql_int, sql_str,
+    _workflow_of, ch_str, finish_row, rand_ts, rand_ts_after, source_table, sql_bool, sql_float, sql_int,
+    sql_str,
 )
 
 
@@ -49,6 +50,12 @@ def _analysis_result_cols(prefix):
     return tuple(cols)
 
 
+def _analysis_document():
+    """The analysis result's model-configuration map: empty as built in, a real document in profile mode."""
+    profile = active_profile()
+    return {} if profile is None else profile.analysis_metadata()
+
+
 def _analysis_result_vals():
     """Values for the 24 columns of _analysis_result_cols(), in the same order."""
     # betavariate(4, 1.5) skews toward 1.0, matching production where most
@@ -62,7 +69,7 @@ def _analysis_result_vals():
     realness_prob = round(random.betavariate(8, 2), 4)
     realness_thr  = round(random.uniform(0.5, 0.9), 4)
     vals = [
-        sql_float(quality), sql_float(threshold), _map_ss({}),
+        sql_float(quality), sql_float(threshold), _map_ss(_analysis_document()),
         sql_float(liveness_prob), sql_float(liveness_thr),
         sql_float(realness_prob), sql_float(realness_thr),
     ]
@@ -206,11 +213,12 @@ _PAT_AUDIT_SERVICE = "patient-audit-service"
 
 
 def _audit_metadata(event_type, tenant, ts, workflow_id=None):
-    return _metadata_vals(tenant, event_type, event_type, _PAT_AUDIT_SERVICE, ts, workflow_id)
+    return _metadata_vals(tenant, event_type, event_type, _PAT_AUDIT_SERVICE, ts, workflow_id,
+                          source_table("patient_audit_events", event_type))
 
 
-def _audit_workflow(table):
-    """Workflow id for an audit event that shares none with another event: None (a fresh
+def _unshared_workflow(table):
+    """Workflow id for an audit or face event that shares none with another event: None (a fresh
     random id) normally; in profile mode empty at the table's real rate."""
     if active_profile() is None:
         return None
@@ -303,7 +311,7 @@ def _patient_creation_vals(k):
 def _patient_search_vals(k):
     tenant = _tenant_of(k)
     ts = _near(k, MONTH_MS)
-    metadata = _audit_metadata("PatientSearch", tenant, ts, _audit_workflow("patient_audit_searches"))
+    metadata = _audit_metadata("PatientSearch", tenant, ts, _unshared_workflow("patient_audit_searches"))
     searched_ids = [random.choice(_PATIENTS) for _ in range(_count(5, "search_patient_ids_count"))]
     return metadata + [
         _arr_s(searched_ids),
@@ -317,7 +325,7 @@ def _patient_search_vals(k):
 def _patient_read_vals(k):
     tenant = _tenant_of(k)
     ts = _near(k, MONTH_MS)
-    metadata = _audit_metadata("PatientRead", tenant, ts, _audit_workflow("patient_audit_reads"))
+    metadata = _audit_metadata("PatientRead", tenant, ts, _unshared_workflow("patient_audit_reads"))
     return metadata + [
         sql_str(_patient_of(k)),
         sql_str(random.choice(_USERS)),
@@ -333,7 +341,7 @@ def _patient_deletion_vals(k):
     # Same (tenant, patient) as the creation of k, so audit_extract can restore the
     # original enrollment source; usually after it, occasionally before.
     ts = _deletion_ts(k)
-    metadata = _audit_metadata("PatientDeletion", tenant, ts, _audit_workflow("patient_audit_deletions"))
+    metadata = _audit_metadata("PatientDeletion", tenant, ts, _unshared_workflow("patient_audit_deletions"))
     deleted_by = _pick_deleted_by()
     return metadata + [
         sql_str(_patient_of(k)),
@@ -370,7 +378,7 @@ def _patient_update_vals(k):
     demographic_type = _pick_update_type()
     # A ReEnrollment update shares (tenant, workflow) with the face Enrollment of k (arm 7).
     # Any other update gets a fresh random workflow.
-    workflow_id = _workflow_of(k) if demographic_type == "ReEnrollment" else _audit_workflow("patient_audit_updates")
+    workflow_id = _workflow_of(k) if demographic_type == "ReEnrollment" else _unshared_workflow("patient_audit_updates")
     metadata = _audit_metadata("PatientUpdate", tenant, ts, workflow_id)
     return metadata + [
         sql_str(_patient_of(k)),
@@ -399,7 +407,7 @@ def _gen_patient_audit_row():
     event_type = _PAT_AUDIT_MIX.pick()
     k = _pick_entity()
     vals = _PAT_AUDIT_BUILDERS[event_type](k)
-    return event_type, _PAT_AUDIT_COL_MAP[event_type], "(" + ", ".join(vals) + ")"
+    return finish_row("patient_audit_events", event_type, _PAT_AUDIT_COL_MAP[event_type], vals)
 
 
 # ---------------------------------------------------------------------------
@@ -500,7 +508,8 @@ _ACTIVITY_SERVICE = "activity-service"
 
 
 def _activity_metadata(event_type, tenant, ts, workflow_id=None):
-    return _metadata_vals(tenant, event_type, event_type, _ACTIVITY_SERVICE, ts, workflow_id)
+    return _metadata_vals(tenant, event_type, event_type, _ACTIVITY_SERVICE, ts, workflow_id,
+                          source_table("activity_events", event_type))
 
 
 def _random_or_empty_workflow(table):
@@ -679,7 +688,7 @@ def _gen_activity_row():
     event_type = _ACTIVITY_MIX.pick()
     k = _pick_entity()
     vals = _ACT_BUILDERS[event_type](k)
-    return event_type, _ACT_COL_MAP[event_type], "(" + ", ".join(vals) + ")"
+    return finish_row("activity_events", event_type, _ACT_COL_MAP[event_type], vals)
 
 
 # ---------------------------------------------------------------------------
@@ -701,7 +710,7 @@ def _gen_data_import_row():
     k = _pick_entity()
     ts = _near(k, MONTH_MS)
     metadata = _metadata_vals(_tenant_of(k), "DataImportProcessingResult", "DataImportProcessingResult",
-                              "data-import-service", ts)
+                              "data-import-service", ts, table=source_table("data_import_events", "DataImportProcessingResult"))
     profile = active_profile()
     if profile is None:
         result = random.choice(_IMPORT_RESULTS)
@@ -722,7 +731,7 @@ def _gen_data_import_row():
         sql_str(_rand_uuid() if job is None else job),              # import_job_id
         sql_int(rand_ts_after(ts)),
     ]
-    return "DataImportProcessingResult", _DATA_IMPORT_COLS, "(" + ", ".join(vals) + ")"
+    return finish_row("data_import_events", "DataImportProcessingResult", _DATA_IMPORT_COLS, vals)
 
 
 # ---------------------------------------------------------------------------
@@ -802,7 +811,8 @@ _FACE_BIO_SERVICE = "face-biometric-service"
 
 
 def _face_bio_metadata(event_type, tenant, ts, workflow_id=None):
-    return _metadata_vals(tenant, event_type, event_type, _FACE_BIO_SERVICE, ts, workflow_id)
+    return _metadata_vals(tenant, event_type, event_type, _FACE_BIO_SERVICE, ts, workflow_id,
+                          source_table("face_biometric_events", event_type))
 
 
 # One builder per event type. Each takes the entity index k and returns the event's values in
@@ -840,7 +850,7 @@ def _enrollment_vals(k):
 
 def _face_identification_vals(k):
     ts = _near(k, MONTH_MS)
-    metadata = _face_bio_metadata("Identification", _tenant_of(k), ts)
+    metadata = _face_bio_metadata("Identification", _tenant_of(k), ts, _unshared_workflow("face_biometric_identifications"))
     matches = [(_rand_uuid(), _rand_uuid(), _rand_uuid(), _match_score())
                for _ in range(random.randint(0, 3))]
     return metadata + [
@@ -853,7 +863,7 @@ def _face_identification_vals(k):
 
 def _face_verification_vals(k):
     ts = _near(k, MONTH_MS)
-    metadata = _face_bio_metadata("Verification", _tenant_of(k), ts)
+    metadata = _face_bio_metadata("Verification", _tenant_of(k), ts, _unshared_workflow("face_biometric_verifications"))
     return metadata + [
         sql_str(_user_of(k)),
         sql_str(random.choice(_USERS)),
@@ -870,7 +880,7 @@ def _face_deletion_vals(k):
     # Same identifiers as an Enrollment of k. A deletion removes one catalog, so a user
     # enrolled in two catalogs is only fully deleted once both are deleted (00050).
     ts = _deletion_ts(k)
-    metadata = _face_bio_metadata("Deletion", _tenant_of(k), ts)
+    metadata = _face_bio_metadata("Deletion", _tenant_of(k), ts, _unshared_workflow("face_biometric_deletions"))
     return metadata + [
         sql_str(_user_of(k)),
         sql_str(_authenticator_of(k)),
@@ -900,7 +910,7 @@ def _gen_face_biometric_row():
     event_type = _FACE_BIO_MIX.pick()
     k = _pick_entity()
     vals = _FB_BUILDERS[event_type](k)
-    return event_type, _FB_COL_MAP[event_type], "(" + ", ".join(vals) + ")"
+    return finish_row("face_biometric_events", event_type, _FB_COL_MAP[event_type], vals)
 
 
 # ---------------------------------------------------------------------------
@@ -934,7 +944,8 @@ def _gen_config_audit_row():
     tenant = random.choice(_TENANTS)
     ts = rand_ts()
     metadata = _metadata_vals(tenant, "ConfigurationSnapshot", "ConfigurationSnapshot",
-                              "configuration-audit-service", ts)
+                              "configuration-audit-service", ts,
+                              table=source_table("configuration_audit_events", "ConfigurationSnapshot"))
     action = random.choice(_CONFIG_ACTIONS)
     name = random.choice(_CONFIG_NAMES)
     value = _config_value(name)
@@ -945,7 +956,7 @@ def _gen_config_audit_row():
         sql_int(rand_ts_after(ts)),
         sql_str(random.choice(_USERS)),
     ]
-    return "ConfigurationSnapshot", _CONFIG_AUDIT_COLS, "(" + ", ".join(vals) + ")"
+    return finish_row("configuration_audit_events", "ConfigurationSnapshot", _CONFIG_AUDIT_COLS, vals)
 
 
 # ---------------------------------------------------------------------------
@@ -1024,7 +1035,8 @@ _HL7_COLS = _METADATA_COLS + (
 def _gen_hl7_row():
     k = _pick_entity()
     ts = _near(k, MONTH_MS)
-    metadata = _metadata_vals(_tenant_of(k), "PhotoUpload", "PhotoUpload", "hl7-outbound-service", ts)
+    metadata = _metadata_vals(_tenant_of(k), "PhotoUpload", "PhotoUpload", "hl7-outbound-service", ts,
+                              table=source_table("hl7_outbound_events", "PhotoUpload"))
     updated_ts = rand_ts_after(ts)
     errored = random.random() < 0.05
     processed = (not errored) and random.random() > 0.02
@@ -1042,7 +1054,7 @@ def _gen_hl7_row():
         sql_str(_patient_of(k)),
         sql_bool(processed),
     ]
-    return "PhotoUpload", _HL7_COLS, "(" + ", ".join(vals) + ")"
+    return finish_row("hl7_outbound_events", "PhotoUpload", _HL7_COLS, vals)
 
 
 # ---------------------------------------------------------------------------
