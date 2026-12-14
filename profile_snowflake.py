@@ -3,6 +3,10 @@
 Profile the Snowflake integration-environment extracts into an aggregate-only JSON file that
 generate_data.py can use to shape synthetic data (see --profile there).
 
+Only the event-level tables behind the Bronze tables are read (plus id_proofing_inquiries for the
+IDV table). The Gold outputs (activity_extract, audit_extract, enrollment_licenses) are not: the
+ClickHouse views compute those from Bronze, so the generator must not be shaped by them.
+
 The extracts hold real patient and user data, so the profile keeps only aggregates: counts,
 rates, quantiles, rank-ordered tenant shares and category labels that are product vocabulary.
 No tenant, patient, user, workflow or location id and no email, name or free text is written;
@@ -55,6 +59,13 @@ _NULLABLE_COLUMNS = (
     "UPDATED_BY", "UPDATED_AT", "OLD_VALUE", "NEW_VALUE", "CONSENT_ID",
 )
 
+# The tables behind the Bronze activity_events table; their union is that table's data.
+_ACTIVITY_TABLES = (
+    "activity_identifications", "activity_verifications", "activity_pre_enroll_identifications",
+    "activity_demographic_identifications", "activity_emergency_searches",
+    "activity_pre_demographics_update_verifications",
+)
+
 # Service names are product vocabulary; anything that is not a plain lower-case token is dropped.
 _SERVICE_NAME = "'^[a-z][a-z0-9_-]{2,40}$'"
 
@@ -78,6 +89,7 @@ def _label_sql(col):
 class Duck:
     def __init__(self, tables_dir, memory_limit, threads):
         self.dir = tables_dir
+        self.names = {f[:-4] for f in os.listdir(tables_dir) if f.endswith(".csv")}
         self.prelude = f"SET memory_limit='{memory_limit}'; SET threads={threads};"
         if not shutil.which("duckdb"):
             sys.exit("ERROR: the duckdb command-line binary is not on PATH")
@@ -100,6 +112,10 @@ class Duck:
         rows = self.q(sql)
         return rows[0] if rows else {}
 
+    def union(self, names, columns="TENANT_ID, OCCURRED_AT"):
+        """One relation holding `columns` of every table in `names`."""
+        return "(" + " UNION ALL ".join(f"SELECT {columns} FROM {self.csv(n)}" for n in names) + ")"
+
     def dist(self, expr, name, where="", limit=40):
         """{value: share} of a categorical expression over table `name`, most common first."""
         rows = self.q(
@@ -108,9 +124,11 @@ class Duck:
         return {str(r["v"]): round(r["n"] / total, 6) for r in rows}
 
 
-def tenant_shares(d, name, top=2000):
-    """Rank-ordered share of rows per tenant (largest first), without the tenant ids."""
-    rows = d.q(f"SELECT count(*) n FROM {d.csv(name)} GROUP BY TENANT_ID ORDER BY 1 DESC")
+def tenant_shares(d, source, top=2000):
+    """Rank-ordered share of rows per tenant (largest first), without the tenant ids.
+    `source` is a table name or a SQL relation with a TENANT_ID column."""
+    rel = d.csv(source) if source in d.names else source
+    rows = d.q(f"SELECT count(*) n FROM {rel} GROUP BY TENANT_ID ORDER BY 1 DESC")
     total = sum(r["n"] for r in rows)
     return {
         "tenants": len(rows),
@@ -181,7 +199,7 @@ def profile(d):
               "activity_demographic_identifications", "activity_emergency_searches",
               "patient_audit_creations", "patient_audit_deletions", "patient_audit_reads",
               "patient_audit_searches", "patient_audit_updates", "data_import_processing_result",
-              "face_biometric_enrollments", "id_proofing_inquiries", "location", "enrollment_licenses"]
+              "face_biometric_enrollments", "id_proofing_inquiries", "location"]
     out["rows"] = {t: d.one(f"SELECT count(*) n FROM {d.csv(t)}")["n"] for t in tables}
 
     # -- event mixes (row share per event type) --------------------------------------------------
@@ -198,21 +216,20 @@ def profile(d):
         "activity_events": {k: v / sum(act.values()) for k, v in act.items()},
         "patient_audit_events": {k: v / sum(pa.values()) for k, v in pa.items()},
     }
-    out["activity_extract_arms"] = d.dist("ACTIVITY_TYPE || ': ' || ACTIVITY_SUBTYPE", "activity_extract")
 
     # -- tenants: how rows concentrate -----------------------------------------------------------
     out["tenant_shares"] = {
         "patient_audit": tenant_shares(d, "patient_audit_creations"),
         "patient_audit_reads": tenant_shares(d, "patient_audit_reads"),
-        "activity": tenant_shares(d, "activity_extract"),
+        "activity": tenant_shares(d, d.union(_ACTIVITY_TABLES)),
         "face_biometric": tenant_shares(d, "face_biometric_enrollments"),
         "data_import": tenant_shares(d, "data_import_processing_result"),
         "id_proofing": tenant_shares(d, "id_proofing_inquiries"),
     }
 
     # -- time ------------------------------------------------------------------------------------
-    months = d.q(f"SELECT substr(ACTIVITY_DATE,1,7) ym, count(*) n FROM {d.csv('activity_extract')} "
-                 "WHERE ACTIVITY_DATE >= '2024-01' GROUP BY 1 ORDER BY 1")
+    months = d.q(f"SELECT substr(OCCURRED_AT,1,7) ym, count(*) n FROM {d.union(_ACTIVITY_TABLES)} "
+                 "WHERE OCCURRED_AT >= '2024-01' GROUP BY 1 ORDER BY 1")
     total = sum(r["n"] for r in months)
     out["time"] = {
         "first_month": months[0]["ym"], "last_month": months[-1]["ym"],
@@ -224,7 +241,7 @@ def profile(d):
     # -- empty workflow / null location / null source per table ----------------------------------
     rates = {}
     for t in tables:
-        if t in ("location", "enrollment_licenses", "id_proofing_inquiries"):
+        if t in ("location", "id_proofing_inquiries"):
             continue
         cols = {"empty_workflow": "WORKFLOW_ID"}
         if t not in ("data_import_processing_result", "face_biometric_enrollments"):
@@ -258,7 +275,6 @@ def profile(d):
             "WHEN UPDATED_DEMOGRAPHIC_TYPE LIKE 'urn:oid:%' THEN '<oid>' ELSE UPDATED_DEMOGRAPHIC_TYPE END",
             "patient_audit_updates", limit=20),
         "patient_update_is_encrypted": d.dist("IS_ENCRYPTED", "patient_audit_updates", limit=3),
-        "activity_extract_source": d.dist(_label_sql("SOURCE"), "activity_extract"),
         "identification_source": d.dist(_label_sql("SOURCE"), "activity_identifications"),
         "verification_source": d.dist(_label_sql("SOURCE"), "activity_verifications"),
         "pre_enroll_source": d.dist(_label_sql("SOURCE"), "activity_pre_enroll_identifications"),
@@ -327,15 +343,6 @@ def profile(d):
             f"FROM {de} d JOIN {created} c USING (TENANT_ID, PATIENT_ID)")["v"],
         "deletion_before_creation": round(d.one(
             f"SELECT avg((d.OCCURRED_AT::timestamp < c.created)::int) v FROM {de} d JOIN {created} c USING (TENANT_ID, PATIENT_ID)")["v"], 4),
-        "activity_extract_events_per_patient_quantiles": d.one(
-            f"SELECT quantile_cont(n, [.5,.9,.99,.999]) v FROM (SELECT count(*) n FROM {d.csv('activity_extract')} GROUP BY TENANT_ID, PATIENT_ID)")["v"],
-        "audit_extract_events_per_patient_quantiles": d.one(
-            f"SELECT quantile_cont(n, [.5,.9,.99,.999]) v FROM (SELECT count(*) n FROM {d.csv('audit_extract')} GROUP BY PATIENT_ID)")["v"],
-        "patients_inactive_over_months": {
-            str(m): round(d.one(
-                f"SELECT avg((m < now() - INTERVAL {m} MONTH)::int) v FROM "
-                f"(SELECT max(ACTIVITY_DATE::timestamp) m FROM {d.csv('activity_extract')} GROUP BY TENANT_ID, PATIENT_ID)")["v"], 4)
-            for m in (6, 12, 24, 36)},
     }
 
     # -- face biometric enrollments and licenses -------------------------------------------------
@@ -352,14 +359,6 @@ def profile(d):
             "CASE WHEN ANALYSIS_RESULT IS NULL THEN 'null' WHEN try_cast(json_extract_string(ANALYSIS_RESULT::JSON, '$.livenessProbability') AS DOUBLE) < 0 THEN 'negative' ELSE 'scored' END",
             "face_biometric_enrollments", limit=4),
     }
-    el = d.csv("enrollment_licenses")
-    out["enrollment_licenses"] = {
-        "deleted_share": round(d.one(f"SELECT avg(({'DELETED_DATE'} IS NOT NULL AND DELETED_DATE <> '')::int) v FROM {el}")["v"], 4),
-        "license_days_quantiles": d.one(
-            f"SELECT quantile_cont(date_diff('day', ENROLLED_DATE::timestamp, LICENSE_END_DATE::timestamp), [.1,.5,.9]) v "
-            f"FROM {el} WHERE LICENSE_END_DATE <> ''")["v"],
-    }
-
     # -- data import -----------------------------------------------------------------------------
     di = d.csv("data_import_processing_result")
     out["data_import"] = {
@@ -377,8 +376,6 @@ def profile(d):
         "null_external_id": round(d.one(f"SELECT {null_rate('EXTERNAL_ID')} v FROM {lo}")["v"], 5),
         "per_tenant_quantiles": d.one(
             f"SELECT quantile_cont(n, [.5,.9,.99,1]) v FROM (SELECT count(*) n FROM {lo} GROUP BY TENANT_ID)")["v"],
-        "activity_extract_location_share": round(1 - d.one(
-            f"SELECT {null_rate('LOCATION_ID')} v FROM {d.csv('activity_extract')}")["v"], 5),
     }
     return out
 

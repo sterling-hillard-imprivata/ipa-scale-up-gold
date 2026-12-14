@@ -12,8 +12,8 @@ Usage:
     python local_check.py --rows 100000 --keep    # bigger run, keep the database for poking
     python local_check.py --migrations <dir> --clickhouse <path>
 
-Not applied: 00020, 00036 and 00043 (users, roles, grants), 00026 (grant), 00029, 00030, 00033, 00034
-(other products). 00051 and 00053 read icp_idv, so a stub of that table is created and filled with
+Not applied: 00020, 00036, 00037 and 00044 (another product's table, users, roles, grants), 00026 (grant), 00029, 00030, 00033, 00034
+(other products). 00052 and 00054 read icp_idv, so a stub of that table is created and filled with
 generated rows. Exit status is 1 if any check fails or any step errors.
 """
 
@@ -34,10 +34,11 @@ DEFAULT_MIGRATIONS = os.path.normpath(os.path.join(
     HERE, "..", "..", "..", "infra", "helm", "ch-schema-manager", "migrations"))
 
 # Bronze and Silver/Gold migrations that depend only on patient_secure and icp_idv (00029 and 00033
-# alter other products' tables). 00036 and 00043 create users and grants, so they are not applied.
-APPLY = [21, 22, 23, 24, 25, 27, 28, 31, 32, 35] + list(range(37, 43)) + list(range(44, 54))
+# alter other products' tables). 00036 and 00037 are another product's table, and 00044 drops a
+# user, so they are not applied.
+APPLY = [21, 22, 23, 24, 25, 27, 28, 31, 32, 35] + list(range(38, 44)) + list(range(45, 55))
 
-# Stand-in for the IDV pipeline's table, which 00051 reads; same columns and engine as the one
+# Stand-in for the IDV pipeline's table, which 00052 reads; same columns and engine as the one
 # tools/test-ps-migrations-local.sh stubs.
 ICP_IDV_STUB = """
 CREATE DATABASE IF NOT EXISTS icp_idv;

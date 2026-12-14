@@ -48,7 +48,7 @@ unchanged.
 
 Modelled:
 - One shared tenant space of ~1,400 tenants, heaviest first, weighted by the mean of the
-  patient-audit, patient-read and activity concentrations (top tenant about half the rows, top 10
+  patient-audit, patient-read and activity-event concentrations (top tenant about half the rows, top 10
   about 98%).
 - Timeline from the first to the last day in the data (Feb 2024 to the profile's last day),
   weighted by month.
