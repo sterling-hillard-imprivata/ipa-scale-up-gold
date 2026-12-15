@@ -48,6 +48,7 @@ from table_generators import (
     _gen_location_row, _gen_patient_audit_row, _gen_photo_row, OPT_IN_TABLES, _PAT_AUDIT_MIX,
     _PHOTO_MIX, _reset_location_seq, TABLE_DATABASES, TABLES, apply_profile, clear_profile,
 )
+import generate_data
 import load_clickhouse
 from ipa_profile import ProfileError, load_profile
 from generate_data import (
@@ -1176,6 +1177,45 @@ class TestLoaderRequests(unittest.TestCase):
         tmp.write("".join(inserts))
         tmp.close()
         return tmp.name
+
+    def test_csv_chunks_of_a_partitioned_table_stay_under_the_partition_limit(self):
+        # locations is PARTITION BY tenant_id; one INSERT over 100 tenants is rejected (TOO_MANY_PARTS)
+        class Raw(http.server.BaseHTTPRequestHandler):
+            bodies = []
+
+            def do_POST(self):
+                type(self).bodies.append(self.rfile.read(int(self.headers["Content-Length"])))
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        Raw.bodies = []
+        port = self.serve(Raw)
+        tmp = tempfile.NamedTemporaryFile(suffix=".csv.gz", delete=False)
+        self.addCleanup(os.unlink, tmp.name)
+        tmp.close()
+        with gzip.open(tmp.name, "wt", encoding="utf-8", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["tenant_id", "id", "name"])
+            for t in range(250):
+                for j in range(2):
+                    w.writerow([f"tenant-{t:03d}", f"loc-{t}-{j}", "n"])
+        conn = load_clickhouse.Connection("127.0.0.1", port, "u", "p", False, timeout=5)
+        rows, _ = load_clickhouse._load_csv_file(tmp.name, "locations", 50_000, conn, "d", False)
+        self.assertEqual(rows, 500)
+        self.assertEqual(len(Raw.bodies), 3)
+        per_request = []
+        for body in Raw.bodies:
+            lines = gzip.decompress(body).decode().strip().splitlines()[1:]
+            per_request.append({line.split(",")[0] for line in lines})
+        self.assertTrue(all(len(tenants) <= 100 for tenants in per_request), [len(t) for t in per_request])
+        self.assertEqual(sum(len(t) for t in per_request), 250)   # no tenant split across two requests
+
+    def test_the_partition_limit_matches_the_generators(self):
+        self.assertEqual(load_clickhouse._MAX_PARTITIONS_PER_INSERT, generate_data.MAX_PARTITIONS_PER_INSERT)
 
     def test_a_server_that_never_answers_ends_in_an_error_not_a_hang(self):
         listener = socket.socket()

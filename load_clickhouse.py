@@ -39,6 +39,14 @@ from typing import NamedTuple
 # SQL files already carry the database in their INSERT statements).
 _TABLE_DATABASES = {"idv_proofing_events_silver_mv": "icp_idv"}
 
+# Tables that are PARTITION BY a column, and the limit on how many partitions one INSERT may touch
+# (ClickHouse max_partitions_per_insert_block; keep it equal to generate_data.MAX_PARTITIONS_PER_INSERT).
+# An insert over the limit is rejected with TOO_MANY_PARTS, so a CSV chunk is cut before it would
+# reach a 101st partition. Rows of one partition are contiguous in the generated files, so this
+# costs no extra requests beyond the cut.
+_PARTITION_KEYS = {"locations": "tenant_id"}
+_MAX_PARTITIONS_PER_INSERT = 100
+
 # Seconds to wait for ClickHouse to answer one request before giving up. A dropped connection
 # otherwise leaves the loader waiting forever.
 DEFAULT_REQUEST_TIMEOUT = 120
@@ -202,20 +210,32 @@ def _load_csv_file(filepath: str, table_name: str, csv_chunk_rows: int, conn: Co
         header = next(reader)
         query = (f"INSERT INTO {_database_for(table_name, database)}.{table_name} "
                  f"({', '.join(header)}) FORMAT CSVWithNames")
+        key_column = _PARTITION_KEYS.get(table_name)
+        if key_column is not None and key_column not in header:
+            raise RuntimeError(f"{filepath} has no {key_column} column, which {table_name} is partitioned by")
+        key_index = header.index(key_column) if key_column is not None else None
+        batch_partitions: set = set()
 
         def send():
             if not dry_run:
                 _send_csv_chunk(conn, query, header, batch)
 
         for row in reader:
+            if key_index is not None and row[key_index] not in batch_partitions \
+                    and len(batch_partitions) >= _MAX_PARTITIONS_PER_INSERT:
+                send()
+                total_rows += len(batch)
+                batch, batch_partitions = [], set()
             batch.append(row)
+            if key_index is not None:
+                batch_partitions.add(row[key_index])
             if len(batch) >= csv_chunk_rows:
                 send()
                 total_rows += len(batch)
                 elapsed = time.monotonic() - started_at
                 rows_per_sec = total_rows / elapsed if elapsed > 0 else 0
                 print(f"    {total_rows:>10,} rows  {rows_per_sec:>8,.0f} rows/s", flush=True)
-                batch = []
+                batch, batch_partitions = [], set()
         if batch:
             send()
             total_rows += len(batch)
