@@ -8,4 +8,6 @@ for dir in common synthetic snowflake_load; do
   echo "== $dir"
   (cd "$root/$dir" && python3 -B -m unittest discover) || status=1
 done
+echo "== README commands"
+(cd "$root" && python3 -B -m unittest test_readme_commands) || status=1
 exit $status
