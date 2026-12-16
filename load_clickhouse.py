@@ -67,7 +67,8 @@ class Connection:
         scheme = "https" if self.secure else "http"
         return f"{scheme}://{self.host}:{self.port}/?{query_string}"
 
-    def post(self, query_string: str, data: bytes, extra_headers: dict | None = None) -> None:
+    def request(self, query_string: str, data: bytes, extra_headers: dict | None = None) -> str:
+        """POST `data` and return the response body. Raises RuntimeError on any failure."""
         req = urllib.request.Request(self.url(query_string), data=data, method="POST")
         req.add_header("Authorization", f"Basic {self._credentials}")
         req.add_header("Content-Type", "text/plain; charset=utf-8")
@@ -76,7 +77,7 @@ class Connection:
             req.add_header(name, value)
         try:
             with urllib.request.urlopen(req, context=self._ssl_context, timeout=self.timeout) as resp:
-                resp.read()
+                return resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"HTTP {e.code}: {body[:500]}")
@@ -86,6 +87,13 @@ class Connection:
         except (urllib.error.URLError, ConnectionError, ssl.SSLError, http.client.HTTPException) as e:
             raise RuntimeError(f"connection to {self.host} failed: {getattr(e, 'reason', e)} (the "
                                "request may or may not have been applied)") from e
+
+    def post(self, query_string: str, data: bytes, extra_headers: dict | None = None) -> None:
+        self.request(query_string, data, extra_headers)
+
+    def query(self, sql: str, database: str | None = None) -> str:
+        """Run one read statement and return its body (TabSeparated unless the SQL says FORMAT)."""
+        return self.request(urllib.parse.urlencode({"database": database} if database else {}), sql.encode("utf-8"))
 
 
 def _make_ssl_context() -> ssl.SSLContext:

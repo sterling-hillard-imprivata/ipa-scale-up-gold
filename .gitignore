@@ -12,3 +12,12 @@ ipa-topic-schemas/
 *.csv
 clickhouse
 csv-output-1m/
+
+# Output of convert_snowflake_extract.py. It holds real patient data (names, emails, dates of birth,
+# patient ids) from the Snowflake extracts: never commit it. The converter refuses an output
+# directory inside this repository; these entries are the second guard.
+snowflake-bronze-converted/
+converted/
+*.csv.gz
+conversion-report.json
+*.csv.gz.*.tmp

@@ -1,0 +1,1576 @@
+{
+ "patient_audit_events": [
+  {
+   "name": "metadata_version",
+   "type": "String"
+  },
+  {
+   "name": "metadata_eventId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_tenantId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_actorUserId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_eventName",
+   "type": "String"
+  },
+  {
+   "name": "metadata_actionType",
+   "type": "String"
+  },
+  {
+   "name": "metadata_occurredAt",
+   "type": "Int64"
+  },
+  {
+   "name": "metadata_workflowId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_serviceName",
+   "type": "String"
+  },
+  {
+   "name": "patientCreated_patientId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientCreated_race",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientCreated_dateOfBirth",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientCreated_sex",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientCreated_createdBy",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientCreated_createdAt",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientCreated_createdTimestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "patientCreated_identifiers",
+   "type": "Array(Tuple(tag String, value String))"
+  },
+  {
+   "name": "patientCreated_consentId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientCreated_assuranceLevel",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientCreated_source",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientCreated_locationId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientSearched_patientIds",
+   "type": "Array(String)"
+  },
+  {
+   "name": "patientSearched_searchedBy",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientSearched_searchedAt",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientSearched_createdTimestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "patientSearched_locationId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientRead_patientId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientRead_readBy",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientRead_readAt",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientRead_createdTimestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "patientRead_identifiers",
+   "type": "Array(Tuple(tag String, value String))"
+  },
+  {
+   "name": "patientRead_locationId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientDeleted_patientId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientDeleted_deletedBy",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientDeleted_deletedAt",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientDeleted_createdTimestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "patientDeleted_identifiers",
+   "type": "Array(Tuple(tag String, value String))"
+  },
+  {
+   "name": "patientDeleted_locationId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "consentSaved_consentId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "consentSaved_firstName",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "consentSaved_lastName",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "consentSaved_email",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "consentSaved_required",
+   "type": "Nullable(Bool)"
+  },
+  {
+   "name": "consentSaved_granted",
+   "type": "Nullable(Bool)"
+  },
+  {
+   "name": "consentSaved_version",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "consentSaved_createdBy",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "consentSaved_createdAt",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "consentSaved_createdTimestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "consentSaved_locationId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientUpdated_patientId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientUpdated_updatedDemographicType",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientUpdated_oldValue",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientUpdated_newValue",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientUpdated_isEncrypted",
+   "type": "Nullable(Bool)"
+  },
+  {
+   "name": "patientUpdated_identifiers",
+   "type": "Array(Tuple(tag String, value String))"
+  },
+  {
+   "name": "patientUpdated_updatedTimestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "patientUpdated_updatedBy",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "patientUpdated_locationId",
+   "type": "Nullable(String)"
+  }
+ ],
+ "activity_events": [
+  {
+   "name": "metadata_version",
+   "type": "String"
+  },
+  {
+   "name": "metadata_eventId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_tenantId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_actorUserId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_eventName",
+   "type": "String"
+  },
+  {
+   "name": "metadata_actionType",
+   "type": "String"
+  },
+  {
+   "name": "metadata_occurredAt",
+   "type": "Int64"
+  },
+  {
+   "name": "metadata_workflowId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_serviceName",
+   "type": "String"
+  },
+  {
+   "name": "preEnrollIdentification_dateOfBirth",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "preEnrollIdentification_createdBy",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "preEnrollIdentification_createdAt",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "preEnrollIdentification_createdTimestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "preEnrollIdentification_source",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "preEnrollIdentification_locationId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "identification_matches",
+   "type": "Array(Tuple(patientId String, identifiers Array(Tuple(tag String, value String)), matchingScore Float32))"
+  },
+  {
+   "name": "identification_createdBy",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "identification_createdAt",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "identification_dateOfBirth",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "identification_createdTimestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "identification_source",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "identification_locationId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "verification_patientId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "verification_createdBy",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "verification_createdAt",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "verification_createdTimestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "verification_source",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "verification_locationId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "demographicIdentification_demographicTypes",
+   "type": "Array(String)"
+  },
+  {
+   "name": "demographicIdentification_createdBy",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "demographicIdentification_createdAt",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "demographicIdentification_createdTimestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "demographicIdentification_source",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "demographicIdentification_locationId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "emergencySearch_matches",
+   "type": "Array(Tuple(patientId String, identifiers Array(Tuple(tag String, value String)), matchingScore Float32))"
+  },
+  {
+   "name": "emergencySearch_createdBy",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "emergencySearch_createdAt",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "emergencySearch_createdTimestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "emergencySearch_source",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "emergencySearch_locationId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "preDemographicsUpdateVerification_patientId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "preDemographicsUpdateVerification_createdBy",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "preDemographicsUpdateVerification_createdAt",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "preDemographicsUpdateVerification_createdTimestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "preDemographicsUpdateVerification_source",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "workflowStarted_workflow",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "workflowStarted_createdBy",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "workflowStarted_createdAt",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "workflowStarted_createdTimestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "preEnrollIdentification_identifier_tag",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "preEnrollIdentification_identifier_value",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "preEnrollIdentification_match_patientId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "preEnrollIdentification_match_identifiers",
+   "type": "Array(Tuple(tag String, value String))"
+  },
+  {
+   "name": "preEnrollIdentification_match_matchingScore",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "verification_identifier_tag",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "verification_identifier_value",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "verification_match_patientId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "verification_match_identifiers",
+   "type": "Array(Tuple(tag String, value String))"
+  },
+  {
+   "name": "verification_match_matchingScore",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "demographicIdentification_match_patientId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "demographicIdentification_match_identifiers",
+   "type": "Array(Tuple(tag String, value String))"
+  },
+  {
+   "name": "demographicIdentification_match_matchingScore",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "preDemographicsUpdateVerification_identifier_tag",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "preDemographicsUpdateVerification_identifier_value",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "preDemographicsUpdateVerification_match_patientId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "preDemographicsUpdateVerification_match_identifiers",
+   "type": "Array(Tuple(tag String, value String))"
+  },
+  {
+   "name": "preDemographicsUpdateVerification_match_matchingScore",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "serviceDeskVerification_attemptId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_stateVersion",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "serviceDeskVerification_lookupResult_outcome",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_linkDelivery_channel",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_linkDelivery_contactSource",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_linkDelivery_destination",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_linkDelivery_validityMinutes",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "serviceDeskVerification_linkDelivery_accepted",
+   "type": "Nullable(Bool)"
+  },
+  {
+   "name": "serviceDeskVerification_linkDelivery_errorCode",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_linkDelivery_retryable",
+   "type": "Nullable(Bool)"
+  },
+  {
+   "name": "serviceDeskVerification_photoCheck_attempt",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "serviceDeskVerification_photoCheck_outcome",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_photoCheck_reason",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_docCheck_stage",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_docCheck_inquiryId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_docCheck_template",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_docCheck_mode",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_docCheck_idvStatus",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_docCheck_failureCode",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_docCheck_idvOutcome",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_enrollmentResult_stage",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_enrollmentResult_outcome",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_enrollmentResult_automatic",
+   "type": "Nullable(Bool)"
+  },
+  {
+   "name": "serviceDeskVerification_enrollmentResult_patientId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_stateTransition_fromState",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_stateTransition_toState",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_stateTransition_actor",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_stateTransition_retryable",
+   "type": "Nullable(Bool)"
+  },
+  {
+   "name": "serviceDeskVerification_stateTransition_reason",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "serviceDeskVerification_stateTransition_verifiedBy",
+   "type": "Nullable(String)"
+  }
+ ],
+ "data_import_events": [
+  {
+   "name": "metadata_version",
+   "type": "String"
+  },
+  {
+   "name": "metadata_eventId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_tenantId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_actorUserId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_eventName",
+   "type": "String"
+  },
+  {
+   "name": "metadata_actionType",
+   "type": "String"
+  },
+  {
+   "name": "metadata_occurredAt",
+   "type": "Int64"
+  },
+  {
+   "name": "metadata_workflowId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_serviceName",
+   "type": "String"
+  },
+  {
+   "name": "dataImportProcessingResult_fhirResourceId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "dataImportProcessingResult_patientId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "dataImportProcessingResult_identifiers",
+   "type": "Array(Tuple(tag String, value String))"
+  },
+  {
+   "name": "dataImportProcessingResult_result",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "dataImportProcessingResult_detail",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "dataImportProcessingResult_import_job_id",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "dataImportProcessingResult_createdTimestamp",
+   "type": "Nullable(Int64)"
+  }
+ ],
+ "face_biometric_events": [
+  {
+   "name": "metadata_version",
+   "type": "String"
+  },
+  {
+   "name": "metadata_eventId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_tenantId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_actorUserId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_eventName",
+   "type": "String"
+  },
+  {
+   "name": "metadata_actionType",
+   "type": "String"
+  },
+  {
+   "name": "metadata_occurredAt",
+   "type": "Int64"
+  },
+  {
+   "name": "metadata_workflowId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_serviceName",
+   "type": "String"
+  },
+  {
+   "name": "enrollment_userId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "enrollment_authenticatorId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "enrollment_catalogId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "enrollment_createdBy",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "enrollment_createdAt",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "enrollment_createdTimestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "enrollment_photoId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "enrollment_source",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "identification_matches",
+   "type": "Array(Tuple(userId String, authenticatorId String, catalogId String, matchingScore Float32))"
+  },
+  {
+   "name": "identification_createdBy",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "identification_createdAt",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "identification_createdTimestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "verification_userId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "verification_createdBy",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "verification_createdAt",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "verification_createdTimestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "deletion_userId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "deletion_authenticatorId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "deletion_catalogId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "deletion_createdBy",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "deletion_createdAt",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "deletion_createdTimestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "analysisResult_quality",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "analysisResult_qualityThreshold",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "analysisResult_metadata",
+   "type": "Map(String, String)"
+  },
+  {
+   "name": "analysisResult_livenessProbability",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "analysisResult_livenessThreshold",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "analysisResult_realnessProbability",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "analysisResult_realnessThreshold",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "enrollment_deviceInfo_deviceId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "enrollment_deviceInfo_deviceName",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "enrollment_deviceInfo_frameRate",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "enrollment_deviceInfo_height",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "enrollment_deviceInfo_width",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "enrollment_analysisResult_quality",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "enrollment_analysisResult_qualityThreshold",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "enrollment_analysisResult_metadata",
+   "type": "Map(String, String)"
+  },
+  {
+   "name": "enrollment_analysisResult_livenessProbability",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "enrollment_analysisResult_livenessThreshold",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "enrollment_analysisResult_realnessProbability",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "enrollment_analysisResult_realnessThreshold",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "enrollment_analysisResult_deviceInfo_deviceId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "enrollment_analysisResult_deviceInfo_deviceName",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "enrollment_analysisResult_deviceInfo_frameRate",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "enrollment_analysisResult_deviceInfo_height",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "enrollment_analysisResult_deviceInfo_width",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "enrollment_analysisResult_livenessValidness_brightness",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "enrollment_analysisResult_livenessValidness_brightPixelPct",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "enrollment_analysisResult_livenessValidness_darkPixelPct",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "enrollment_analysisResult_livenessValidness_faceWidth",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "enrollment_analysisResult_livenessValidness_faceHeight",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "enrollment_analysisResult_livenessValidness_sharpness",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "enrollment_analysisResult_livenessValidness_frontality",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "enrollment_analysisResult_livenessValidness_livenessIsValid",
+   "type": "Nullable(Bool)"
+  },
+  {
+   "name": "enrollment_analysisResult_livenessValidness_livenessFeedback",
+   "type": "Array(String)"
+  },
+  {
+   "name": "enrollment_analysisResult_livenessValidness_acceptability",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "enrollment_analysisResult_livenessValidness_maskProbability",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "enrollment_analysisResult_livenessValidness_faceRollAngle",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "identification_deviceInfo_deviceId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "identification_deviceInfo_deviceName",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "identification_deviceInfo_frameRate",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "identification_deviceInfo_height",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "identification_deviceInfo_width",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "identification_analysisResult_quality",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "identification_analysisResult_qualityThreshold",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "identification_analysisResult_metadata",
+   "type": "Map(String, String)"
+  },
+  {
+   "name": "identification_analysisResult_livenessProbability",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "identification_analysisResult_livenessThreshold",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "identification_analysisResult_realnessProbability",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "identification_analysisResult_realnessThreshold",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "identification_analysisResult_deviceInfo_deviceId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "identification_analysisResult_deviceInfo_deviceName",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "identification_analysisResult_deviceInfo_frameRate",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "identification_analysisResult_deviceInfo_height",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "identification_analysisResult_deviceInfo_width",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "identification_analysisResult_livenessValidness_brightness",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "identification_analysisResult_livenessValidness_brightPixelPct",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "identification_analysisResult_livenessValidness_darkPixelPct",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "identification_analysisResult_livenessValidness_faceWidth",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "identification_analysisResult_livenessValidness_faceHeight",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "identification_analysisResult_livenessValidness_sharpness",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "identification_analysisResult_livenessValidness_frontality",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "identification_analysisResult_livenessValidness_livenessIsValid",
+   "type": "Nullable(Bool)"
+  },
+  {
+   "name": "identification_analysisResult_livenessValidness_livenessFeedback",
+   "type": "Array(String)"
+  },
+  {
+   "name": "identification_analysisResult_livenessValidness_acceptability",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "identification_analysisResult_livenessValidness_maskProbability",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "identification_analysisResult_livenessValidness_faceRollAngle",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "verification_match_userId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "verification_match_authenticatorId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "verification_match_catalogId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "verification_match_matchingScore",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "verification_deviceInfo_deviceId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "verification_deviceInfo_deviceName",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "verification_deviceInfo_frameRate",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "verification_deviceInfo_height",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "verification_deviceInfo_width",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "verification_analysisResult_quality",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "verification_analysisResult_qualityThreshold",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "verification_analysisResult_metadata",
+   "type": "Map(String, String)"
+  },
+  {
+   "name": "verification_analysisResult_livenessProbability",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "verification_analysisResult_livenessThreshold",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "verification_analysisResult_realnessProbability",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "verification_analysisResult_realnessThreshold",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "verification_analysisResult_deviceInfo_deviceId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "verification_analysisResult_deviceInfo_deviceName",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "verification_analysisResult_deviceInfo_frameRate",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "verification_analysisResult_deviceInfo_height",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "verification_analysisResult_deviceInfo_width",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "verification_analysisResult_livenessValidness_brightness",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "verification_analysisResult_livenessValidness_brightPixelPct",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "verification_analysisResult_livenessValidness_darkPixelPct",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "verification_analysisResult_livenessValidness_faceWidth",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "verification_analysisResult_livenessValidness_faceHeight",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "verification_analysisResult_livenessValidness_sharpness",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "verification_analysisResult_livenessValidness_frontality",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "verification_analysisResult_livenessValidness_livenessIsValid",
+   "type": "Nullable(Bool)"
+  },
+  {
+   "name": "verification_analysisResult_livenessValidness_livenessFeedback",
+   "type": "Array(String)"
+  },
+  {
+   "name": "verification_analysisResult_livenessValidness_acceptability",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "verification_analysisResult_livenessValidness_maskProbability",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "verification_analysisResult_livenessValidness_faceRollAngle",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "analysisResult_deviceInfo_deviceId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "analysisResult_deviceInfo_deviceName",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "analysisResult_deviceInfo_frameRate",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "analysisResult_deviceInfo_height",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "analysisResult_deviceInfo_width",
+   "type": "Nullable(Int32)"
+  },
+  {
+   "name": "analysisResult_livenessValidness_brightness",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "analysisResult_livenessValidness_brightPixelPct",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "analysisResult_livenessValidness_darkPixelPct",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "analysisResult_livenessValidness_faceWidth",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "analysisResult_livenessValidness_faceHeight",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "analysisResult_livenessValidness_sharpness",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "analysisResult_livenessValidness_frontality",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "analysisResult_livenessValidness_livenessIsValid",
+   "type": "Nullable(Bool)"
+  },
+  {
+   "name": "analysisResult_livenessValidness_livenessFeedback",
+   "type": "Array(String)"
+  },
+  {
+   "name": "analysisResult_livenessValidness_acceptability",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "analysisResult_livenessValidness_maskProbability",
+   "type": "Nullable(Float32)"
+  },
+  {
+   "name": "analysisResult_livenessValidness_faceRollAngle",
+   "type": "Nullable(Float32)"
+  }
+ ],
+ "configuration_audit_events": [
+  {
+   "name": "metadata_version",
+   "type": "String"
+  },
+  {
+   "name": "metadata_eventId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_tenantId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_actorUserId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_eventName",
+   "type": "String"
+  },
+  {
+   "name": "metadata_actionType",
+   "type": "String"
+  },
+  {
+   "name": "metadata_occurredAt",
+   "type": "Int64"
+  },
+  {
+   "name": "metadata_workflowId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_serviceName",
+   "type": "String"
+  },
+  {
+   "name": "configurationSnapshot_name",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "configurationSnapshot_value",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "configurationSnapshot_action",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "configurationSnapshot_triggeredTimestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "configurationSnapshot_triggredBy",
+   "type": "Nullable(String)"
+  }
+ ],
+ "photo_events": [
+  {
+   "name": "metadata_version",
+   "type": "String"
+  },
+  {
+   "name": "metadata_eventId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_tenantId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_actorUserId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_eventName",
+   "type": "String"
+  },
+  {
+   "name": "metadata_actionType",
+   "type": "String"
+  },
+  {
+   "name": "metadata_occurredAt",
+   "type": "Int64"
+  },
+  {
+   "name": "metadata_workflowId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_serviceName",
+   "type": "String"
+  },
+  {
+   "name": "photoAdded_patientId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "photoAdded_photoId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "photoAdded_createdBy",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "photoAdded_createdAt",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "photoAdded_createdTimestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "photoUpdated_patientId",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "photoUpdated_createdBy",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "photoUpdated_createdAt",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "photoUpdated_createdTimestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "photoUpdated_identifiers",
+   "type": "Array(Tuple(tag String, value String))"
+  }
+ ],
+ "hl7_outbound_events": [
+  {
+   "name": "metadata_version",
+   "type": "String"
+  },
+  {
+   "name": "metadata_eventId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_tenantId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_actorUserId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_eventName",
+   "type": "String"
+  },
+  {
+   "name": "metadata_actionType",
+   "type": "String"
+  },
+  {
+   "name": "metadata_occurredAt",
+   "type": "Int64"
+  },
+  {
+   "name": "metadata_workflowId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_serviceName",
+   "type": "String"
+  },
+  {
+   "name": "photo_upload_outbound_event_id",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "photo_upload_offset",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "photo_upload_created_timestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "photo_upload_updated_timestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "photo_upload_errored",
+   "type": "Nullable(Bool)"
+  },
+  {
+   "name": "photo_upload_hl7_sent_timestamp",
+   "type": "Nullable(Int64)"
+  },
+  {
+   "name": "photo_upload_created_by",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "photo_upload_patient_id",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "photo_upload_processed",
+   "type": "Nullable(Bool)"
+  }
+ ],
+ "locations": [
+  {
+   "name": "tenant_id",
+   "type": "String"
+  },
+  {
+   "name": "id",
+   "type": "String"
+  },
+  {
+   "name": "external_id",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "name",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "metadata",
+   "type": "JSON"
+  },
+  {
+   "name": "is_archived",
+   "type": "Bool"
+  },
+  {
+   "name": "created_by",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "created_at",
+   "type": "DateTime64(9, 'UTC')"
+  },
+  {
+   "name": "modified_by",
+   "type": "Nullable(String)"
+  },
+  {
+   "name": "modified_at",
+   "type": "Nullable(DateTime64(9, 'UTC'))"
+  },
+  {
+   "name": "loaded_at",
+   "type": "DateTime64(3, 'UTC')"
+  }
+ ],
+ "idv_proofing_events_silver_mv": [
+  {
+   "name": "event_type",
+   "type": "String"
+  },
+  {
+   "name": "metadata_tenantId",
+   "type": "String"
+  },
+  {
+   "name": "metadata_eventName",
+   "type": "String"
+  },
+  {
+   "name": "metadata_actionType",
+   "type": "String"
+  },
+  {
+   "name": "inquiry_id",
+   "type": "String"
+  },
+  {
+   "name": "template_type",
+   "type": "String"
+  },
+  {
+   "name": "env",
+   "type": "String"
+  },
+  {
+   "name": "completed_at_ts",
+   "type": "Nullable(DateTime64(3))"
+  },
+  {
+   "name": "occurred_at",
+   "type": "DateTime64(3)"
+  },
+  {
+   "name": "verification_count",
+   "type": "UInt32"
+  }
+ ]
+}
