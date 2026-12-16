@@ -7,7 +7,7 @@ configurable chunks via the HTTP interface (no clickhouse-client binary needed).
 
 Usage:
     python3 load_clickhouse.py --host <host> --password <password>
-    python3 load_clickhouse.py --host <host> --password <pw> --batch-inserts 5
+    python3 load_clickhouse.py --host <host> --password <pw> --tables hl7_outbound_events --skip-inserts 120
     python3 load_clickhouse.py --host <host> --password <pw> --tables hl7_outbound_events
     python3 load_clickhouse.py --host <host> --password <pw> --dry-run
 
@@ -24,6 +24,7 @@ import argparse
 import base64
 import csv
 import gzip
+import http.client
 import io
 import os
 import ssl
@@ -38,14 +39,24 @@ from typing import NamedTuple
 # SQL files already carry the database in their INSERT statements).
 _TABLE_DATABASES = {"idv_proofing_events_silver_mv": "icp_idv"}
 
-# The generator's default INSERT size, used only to estimate rows in the "Batch size" message.
-_ASSUMED_ROWS_PER_INSERT = 5000
+# Tables that are PARTITION BY a column, and the limit on how many partitions one INSERT may touch
+# (ClickHouse max_partitions_per_insert_block; keep it equal to generate_data.MAX_PARTITIONS_PER_INSERT).
+# An insert over the limit is rejected with TOO_MANY_PARTS, so a CSV chunk is cut before it would
+# reach a 101st partition. Rows of one partition are contiguous in the generated files, so this
+# costs no extra requests beyond the cut.
+_PARTITION_KEYS = {"locations": "tenant_id"}
+_MAX_PARTITIONS_PER_INSERT = 100
+
+# Seconds to wait for ClickHouse to answer one request before giving up. A dropped connection
+# otherwise leaves the loader waiting forever.
+DEFAULT_REQUEST_TIMEOUT = 120
 
 
 class Connection:
     """Where to send requests and how to authenticate. Nothing connects until post() is called."""
 
-    def __init__(self, host, port, user, password, secure):
+    def __init__(self, host, port, user, password, secure, timeout=DEFAULT_REQUEST_TIMEOUT):
+        self.timeout = timeout
         self.host = host
         self.port = port
         self.secure = secure
@@ -64,11 +75,17 @@ class Connection:
         for name, value in (extra_headers or {}).items():
             req.add_header(name, value)
         try:
-            with urllib.request.urlopen(req, context=self._ssl_context) as resp:
+            with urllib.request.urlopen(req, context=self._ssl_context, timeout=self.timeout) as resp:
                 resp.read()
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"HTTP {e.code}: {body[:500]}")
+        except TimeoutError:
+            raise RuntimeError(f"no answer from {self.host} within {self.timeout}s (the request may or "
+                               "may not have been applied)") from None
+        except (urllib.error.URLError, ConnectionError, ssl.SSLError, http.client.HTTPException) as e:
+            raise RuntimeError(f"connection to {self.host} failed: {getattr(e, 'reason', e)} (the "
+                               "request may or may not have been applied)") from e
 
 
 def _make_ssl_context() -> ssl.SSLContext:
@@ -127,36 +144,45 @@ def _iter_inserts(filepath: str):
 
 
 def load_file(filepath: str, batch_inserts: int, conn: Connection, database: str,
-              dry_run: bool) -> tuple[int, float]:
-    """Load one SQL file, several INSERTs per request. Returns (total_inserts, elapsed_seconds)."""
+              dry_run: bool, skip_inserts: int = 0) -> tuple[int, float]:
+    """Load one SQL file, several INSERTs per request. The first `skip_inserts` INSERTs are read
+    and not sent (to resume a load). Returns (inserts sent, elapsed_seconds). A failed request
+    raises RuntimeError saying how many INSERTs of the file were sent before it."""
     started_at = time.monotonic()
     batch = []
-    total_inserts = 0
-    rows_per_insert = None
+    sent = 0
+    sent_rows = 0
 
     def send(inserts):
+        nonlocal sent, sent_rows
         if not dry_run:
-            conn.post(f"database={database}", "\n".join(inserts).encode("utf-8"))
+            try:
+                conn.post(f"database={database}", "\n".join(inserts).encode("utf-8"))
+            except RuntimeError as e:
+                done = skip_inserts + sent
+                raise RuntimeError(
+                    f"{e}\n  {done} INSERTs of this file were sent before the failing request, which "
+                    f"held INSERTs {done + 1}-{done + len(inserts)}. To resume, rerun with --tables "
+                    f"for this table and --skip-inserts {done}. If the failing request was applied, "
+                    "its rows load twice unless the server drops the identical block.") from e
+        sent += len(inserts)
+        sent_rows += sum(i.count("\n    (") for i in inserts)
 
-    for insert in _iter_inserts(filepath):
-        if rows_per_insert is None:
-            rows_per_insert = insert.count("\n    (")
+    for number, insert in enumerate(_iter_inserts(filepath), start=1):
+        if number <= skip_inserts:
+            continue
         batch.append(insert)
         if len(batch) >= batch_inserts:
             send(batch)
-            total_inserts += len(batch)
-            rows_so_far = total_inserts * (rows_per_insert or 1)
             elapsed = time.monotonic() - started_at
-            rows_per_sec = rows_so_far / elapsed if elapsed > 0 else 0
-            print(f"    {total_inserts:>6} inserts  (~{rows_so_far:>10,} rows)  "
-                  f"{rows_per_sec:>8,.0f} rows/s", flush=True)
+            print(f"    {skip_inserts + sent:>6} inserts  ({sent_rows:>10,} rows sent)  "
+                  f"{sent_rows / elapsed if elapsed > 0 else 0:>8,.0f} rows/s", flush=True)
             batch = []
 
     if batch:
         send(batch)
-        total_inserts += len(batch)
 
-    return total_inserts, time.monotonic() - started_at
+    return sent, time.monotonic() - started_at
 
 
 # --- csv.gz files ------------------------------------------------------------------------
@@ -184,20 +210,32 @@ def _load_csv_file(filepath: str, table_name: str, csv_chunk_rows: int, conn: Co
         header = next(reader)
         query = (f"INSERT INTO {_database_for(table_name, database)}.{table_name} "
                  f"({', '.join(header)}) FORMAT CSVWithNames")
+        key_column = _PARTITION_KEYS.get(table_name)
+        if key_column is not None and key_column not in header:
+            raise RuntimeError(f"{filepath} has no {key_column} column, which {table_name} is partitioned by")
+        key_index = header.index(key_column) if key_column is not None else None
+        batch_partitions: set = set()
 
         def send():
             if not dry_run:
                 _send_csv_chunk(conn, query, header, batch)
 
         for row in reader:
+            if key_index is not None and row[key_index] not in batch_partitions \
+                    and len(batch_partitions) >= _MAX_PARTITIONS_PER_INSERT:
+                send()
+                total_rows += len(batch)
+                batch, batch_partitions = [], set()
             batch.append(row)
+            if key_index is not None:
+                batch_partitions.add(row[key_index])
             if len(batch) >= csv_chunk_rows:
                 send()
                 total_rows += len(batch)
                 elapsed = time.monotonic() - started_at
                 rows_per_sec = total_rows / elapsed if elapsed > 0 else 0
                 print(f"    {total_rows:>10,} rows  {rows_per_sec:>8,.0f} rows/s", flush=True)
-                batch = []
+                batch, batch_partitions = [], set()
         if batch:
             send()
             total_rows += len(batch)
@@ -237,8 +275,14 @@ def _build_parser():
     parser.add_argument("--no-secure",     dest="secure", action="store_false")
     parser.add_argument("--input-dir",     default="./sql-output",
                         help="Directory containing .sql files (default: ./sql-output)")
-    parser.add_argument("--batch-inserts",   type=int, default=10,
-                        help="INSERT statements per request for SQL files (default: 10)")
+    parser.add_argument("--batch-inserts",   type=int, default=1,
+                        help="INSERT statements per request for SQL files (default: 1; ClickHouse "
+                             "Cloud dropped the connection on requests holding several large INSERTs)")
+    parser.add_argument("--request-timeout", type=int, default=DEFAULT_REQUEST_TIMEOUT,
+                        help=f"Seconds to wait for each answer (default: {DEFAULT_REQUEST_TIMEOUT})")
+    parser.add_argument("--skip-inserts",  type=int, default=0,
+                        help="Resume a SQL load: skip this many INSERTs at the start of the file. "
+                             "Needs --tables with exactly one SQL table; a failed load prints the number")
     parser.add_argument("--csv-chunk-rows", type=int, default=50_000,
                         help="Rows per gzip chunk for CSV files (default: 50 000)")
     parser.add_argument("--tables",        nargs="*", default=None,
@@ -254,7 +298,8 @@ def _load_sql_table(table_name, target, args, conn):
     size_mb = os.path.getsize(filepath) / 1_048_576
     print(f"→ {table_name}  ({size_mb:.0f} MB)")
     try:
-        inserts, elapsed = load_file(filepath, args.batch_inserts, conn, args.database, args.dry_run)
+        inserts, elapsed = load_file(filepath, args.batch_inserts, conn, args.database, args.dry_run,
+                                     args.skip_inserts)
     except RuntimeError as e:
         print(f"\n  ERROR loading {table_name}: {e}", file=sys.stderr)
         raise SystemExit(1)
@@ -304,6 +349,12 @@ def main():
         parser.error("--batch-inserts must be >= 1")
     if args.csv_chunk_rows < 1:
         parser.error("--csv-chunk-rows must be >= 1")
+    if args.request_timeout < 1:
+        parser.error("--request-timeout must be >= 1")
+    if args.skip_inserts < 0:
+        parser.error("--skip-inserts must be >= 0")
+    if args.skip_inserts and not (args.tables and len(args.tables) == 1):
+        parser.error("--skip-inserts needs --tables with exactly one table")
 
     targets = _find_targets(args.input_dir, args.tables)
     if not targets:
@@ -316,14 +367,18 @@ def main():
             print(f"ERROR: tables not found in {args.input_dir}: {missing}", file=sys.stderr)
             raise SystemExit(1)
 
+    if args.skip_inserts and targets[args.tables[0]].kind != "sql":
+        print(f"ERROR: --skip-inserts only applies to SQL files, and {args.tables[0]} is loaded from csv.gz",
+              file=sys.stderr)
+        raise SystemExit(1)
+
     if args.dry_run:
         print("DRY RUN — no data will be sent to ClickHouse\n")
 
     print(f"Loading {len(targets)} table(s) → {args.host}:{args.port}/{args.database}")
-    print(f"Batch size: {args.batch_inserts} INSERTs per request "
-          f"(~{args.batch_inserts * _ASSUMED_ROWS_PER_INSERT:,} rows)\n")
+    print(f"Batch size: {args.batch_inserts} INSERTs per request; request timeout {args.request_timeout}s\n")
 
-    conn = Connection(args.host, args.port, args.user, args.password, args.secure)
+    conn = Connection(args.host, args.port, args.user, args.password, args.secure, args.request_timeout)
     started_at = time.monotonic()
     summary = []
     for table_name in sorted(targets):

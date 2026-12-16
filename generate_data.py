@@ -45,10 +45,16 @@ Usage:
     python generate_data.py --rows 5000000 --batch-size 10000
     python generate_data.py --tables patient_audit_events activity_events
     python generate_data.py --rows-map hl7_outbound_events=8000000 patient_audit_events=3000000
+    python generate_data.py --profile snowflake_profile.json    # shaped after the real data
+
+Profile mode (--profile) draws tenants, timestamps, event mixes, categories and null rates from
+an aggregate profile of the real data instead of the built-in distributions; see index.md and
+profile_snowflake.py. Without --profile the output is the built-in distributions, unchanged.
 """
 
 import argparse
 import csv
+import datetime
 import gzip
 import os
 import random
@@ -56,7 +62,10 @@ import sys
 import time
 
 from generator_common import set_entity_pool, set_tenant_prefix
-from table_generators import FIXED_ROWS, OPT_IN_TABLES, TABLES, TABLE_DATABASES, _reset_location_seq
+from ipa_profile import ProfileError
+from table_generators import (
+    FIXED_ROWS, OPT_IN_TABLES, TABLES, TABLE_DATABASES, _reset_location_seq, apply_profile,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -133,6 +142,29 @@ def _insert_statement(table_name: str, cols: tuple, rows: list) -> str:
     return f"INSERT INTO {database}.{table_name} ({', '.join(cols)}) VALUES\n    {values};\n\n"
 
 
+# ClickHouse rejects an INSERT that touches more than 100 partitions (max_partitions_per_insert_block).
+# `locations` is partitioned by tenant, so one INSERT may carry rows of at most this many tenants.
+MAX_PARTITIONS_PER_INSERT = 100
+_PARTITIONED_BY_FIRST_COLUMN = {"locations"}
+
+
+def _within_partition_limit(table_name, rows):
+    """Split `rows` (SQL tuples) into runs that touch at most MAX_PARTITIONS_PER_INSERT tenants,
+    for tables partitioned by their first column, a tenant id. Other tables come back whole."""
+    if table_name not in _PARTITIONED_BY_FIRST_COLUMN:
+        return [rows]
+    chunks, current, seen = [], [], set()
+    for row in rows:
+        tenant = row.split("'", 2)[1]
+        if tenant not in seen and len(seen) == MAX_PARTITIONS_PER_INSERT:
+            chunks.append(current)
+            current, seen = [], set()
+        seen.add(tenant)
+        current.append(row)
+    chunks.append(current)
+    return chunks
+
+
 def write_sql(table_name: str, gen_fn, rows: int, batch_size: int, out_dir: str):
     """Write <out_dir>/<table_name>.sql. Each batch becomes one INSERT per column group, since
     an INSERT can only name one set of columns. Returns (path, elapsed_seconds)."""
@@ -149,7 +181,8 @@ def write_sql(table_name: str, gen_fn, rows: int, batch_size: int, out_dir: str)
                     _event_type, cols, row = gen_fn()
                     rows_by_cols.setdefault(cols, []).append(row)
                 for cols, row_list in rows_by_cols.items():
-                    f.write(_insert_statement(table_name, cols, row_list))
+                    for chunk in _within_partition_limit(table_name, row_list):
+                        f.write(_insert_statement(table_name, cols, chunk))
                 written += batch
                 if written % report_every == 0 or written == rows:
                     _report_progress(written, rows, started_at)
@@ -237,8 +270,15 @@ def _build_parser():
                              "locations included; idv_proofing_events_silver_mv, written to "
                              "icp_idv, only when named)")
     parser.add_argument("--tenant-prefix", default="tenant_",
-                        help="Tenant id prefix: tenants are <prefix>0001..<prefix>0050 (default: tenant_). "
+                        help="Tenant id prefix: tenants are <prefix>0001..<prefix>0050, or up to the "
+                             "profile's tenant count with --profile (default: tenant_). "
                              "Use a distinct one to load beside earlier generated data.")
+    parser.add_argument("--profile", default=None, metavar="PATH",
+                        help="Shape the data after this profile of the real data (written by "
+                             "profile_snowflake.py). Unreadable or incomplete profiles are an error.")
+    parser.add_argument("--end-date", default=None, metavar="YYYY-MM-DD",
+                        help="With --profile: end of the generated timeline (default: the "
+                             "profile's last day)")
     parser.add_argument("--entity-pool", type=int, default=None,
                         help="Size of the shared entity space (tenant/patient/workflow/authenticator "
                              "keys reused across events). Default: rows/10, 100..200000. Smaller "
@@ -317,6 +357,21 @@ def main():
         set_tenant_prefix(args.tenant_prefix)
     except ValueError as e:
         parser.error(str(e))
+    if args.end_date and not args.profile:
+        parser.error("--end-date only applies with --profile")
+    if args.profile:
+        try:
+            end_date = datetime.date.fromisoformat(args.end_date) if args.end_date else None
+        except ValueError:
+            parser.error(f"--end-date must be YYYY-MM-DD, got {args.end_date!r}")
+        try:
+            profile = apply_profile(args.profile, args.tenant_prefix, end_date)
+        except ProfileError as e:
+            parser.error(str(e))
+        print(f"Profile {args.profile}: {profile.tenant_count:,} tenants, "
+              f"{profile.location_total:,} locations, "
+              f"{datetime.datetime.fromtimestamp(profile.window_start_ms / 1000, datetime.timezone.utc):%Y-%m-%d}"
+              f" .. {datetime.datetime.fromtimestamp(profile.window_end_ms / 1000, datetime.timezone.utc):%Y-%m-%d}")
 
     if args.rows < 1:
         parser.error("--rows must be >= 1")

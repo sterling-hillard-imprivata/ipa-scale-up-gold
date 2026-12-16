@@ -7,16 +7,21 @@ import datetime
 import itertools
 import random
 
+import ipa_profile
 from generator_common import (
+    _LOCATION_TENANT, _NS_IMPORT_JOB, _pick_source, _profile_identifier, _profile_pick,
+    active_profile, apply_profile as _apply_profile_state,
+    clear_profile as _clear_profile_state,
     DAY_MS, MONTH_MS, _ASSURANCE_LEVELS, _CONFIG_ACTIONS, _CONFIG_NAMES, _DEMOGRAPHIC_TYPES,
     _DEVICE_NAMES, _FIRST_NAMES, _IDENTIFIER_TAGS, _IMPORT_RESULTS, _LAST_NAMES, _LOCATIONS,
-    _LOCATIONS_PER_TENANT, _METADATA_COLS, _NS_INQUIRY, _PATIENTS, _PATIENT_SOURCES,
+    _LOCATIONS_PER_TENANT, _METADATA_COLS, _NS_INQUIRY, _PATIENTS,
     _RETENTION_MONTHS, _SETTINGS_NAME, _SEXES, _TENANTS, _TS_MIN_MS, _UPDATE_DEMOGRAPHIC_TYPES,
     _UPDATE_DEMOGRAPHIC_WEIGHTS, _USERS, _WORKFLOWS, _arr_act_matches, _arr_bio_matches,
     _arr_id_tuples, _arr_s, _authenticator_of, _catalog_of, _deletion_ts, _derived_uuid,
     _location_of, _map_ss, _match_score, _maybe_empty_workflow, _metadata_vals, _ms_to_iso, _near,
     _patient_of, _pick_entity, _rand_date, _rand_identifiers, _rand_uuid, _tenant_of, _user_of,
-    _workflow_of, ch_str, rand_ts, rand_ts_after, sql_bool, sql_float, sql_int, sql_str,
+    _workflow_of, ch_str, finish_row, rand_ts, rand_ts_after, source_table, sql_bool, sql_float, sql_int,
+    sql_str,
 )
 
 
@@ -45,6 +50,12 @@ def _analysis_result_cols(prefix):
     return tuple(cols)
 
 
+def _analysis_document():
+    """The analysis result's model-configuration map: empty as built in, a real document in profile mode."""
+    profile = active_profile()
+    return {} if profile is None else profile.analysis_metadata()
+
+
 def _analysis_result_vals():
     """Values for the 24 columns of _analysis_result_cols(), in the same order."""
     # betavariate(4, 1.5) skews toward 1.0, matching production where most
@@ -58,7 +69,7 @@ def _analysis_result_vals():
     realness_prob = round(random.betavariate(8, 2), 4)
     realness_thr  = round(random.uniform(0.5, 0.9), 4)
     vals = [
-        sql_float(quality), sql_float(threshold), _map_ss({}),
+        sql_float(quality), sql_float(threshold), _map_ss(_analysis_document()),
         sql_float(liveness_prob), sql_float(liveness_thr),
         sql_float(realness_prob), sql_float(realness_thr),
     ]
@@ -99,6 +110,11 @@ class _EventMix:
     """How often each event type of a table occurs: a {event type: weight} mapping."""
 
     def __init__(self, weights):
+        self.initial = dict(weights)
+        self.reset(weights)
+
+    def reset(self, weights):
+        """Replace the weights in place (profile mode swaps them and back)."""
         self.types = list(weights)
         self.weights = list(weights.values())
         # Cumulative weights let random.choices() skip re-summing on every call.
@@ -197,7 +213,75 @@ _PAT_AUDIT_SERVICE = "patient-audit-service"
 
 
 def _audit_metadata(event_type, tenant, ts, workflow_id=None):
-    return _metadata_vals(tenant, event_type, event_type, _PAT_AUDIT_SERVICE, ts, workflow_id)
+    return _metadata_vals(tenant, event_type, event_type, _PAT_AUDIT_SERVICE, ts, workflow_id,
+                          source_table("patient_audit_events", event_type))
+
+
+def _unshared_workflow(table):
+    """Workflow id for an audit or face event that shares none with another event: None (a fresh
+    random id) normally; in profile mode empty at the table's real rate."""
+    if active_profile() is None:
+        return None
+    return _maybe_empty_workflow(_rand_uuid(), table)
+
+
+def _count(legacy_max, shape):
+    """How many items: uniform 0..legacy_max, or the profile's distribution for `shape`."""
+    profile = active_profile()
+    if profile is None:
+        return random.randint(0, legacy_max)
+    return profile.pick_count(shape)
+
+
+def _chance(legacy, shape):
+    """True with the built-in probability, or the profile's share of 'yes' for `shape`."""
+    profile = active_profile()
+    return random.random() < (legacy if profile is None else profile.share(shape, "yes"))
+
+
+def _pick_race():
+    if active_profile() is None:
+        return random.choice(["White", "Black", "Asian", "Other", None])
+    return _profile_pick("patient_creation_race")
+
+
+def _pick_sex():
+    if active_profile() is None:
+        return random.choice(_SEXES)
+    return _profile_pick("patient_creation_sex")
+
+
+def _pick_assurance():
+    if active_profile() is None:
+        return random.choice(_ASSURANCE_LEVELS)
+    return _profile_pick("patient_creation_assurance")
+
+
+def _pick_deleted_by():
+    if active_profile() is None:
+        return "Data retention policy" if random.random() < 0.10 else random.choice(_USERS)
+    return _profile_pick("patient_deletion_deleted_by")
+
+
+def _pick_update_type():
+    if active_profile() is None:
+        return random.choices(_UPDATE_DEMOGRAPHIC_TYPES, weights=_UPDATE_DEMOGRAPHIC_WEIGHTS, k=1)[0]
+    return _profile_pick("patient_update_type")
+
+
+def _pick_is_encrypted():
+    if active_profile() is None:
+        return random.random() > 0.5
+    return active_profile().pick("patient_update_is_encrypted") == "True"
+
+
+def _creation_workflow(k):
+    """Workflow of a PatientCreation: usually the one its PreEnrollIdentification shares."""
+    profile = active_profile()
+    if profile is None:
+        return _maybe_empty_workflow(_workflow_of(k))
+    workflow = _workflow_of(k) if random.random() < profile.creation_shares_workflow else _rand_uuid()
+    return _maybe_empty_workflow(workflow, "patient_audit_creations")
 
 
 # One builder per event type. Each takes the entity index k and returns the event's values in
@@ -207,48 +291,48 @@ def _patient_creation_vals(k):
     tenant = _tenant_of(k)
     # Shares (tenant, workflow) with the PreEnrollIdentification of the same k.
     ts = _near(k)
-    metadata = _audit_metadata("PatientCreation", tenant, ts, _maybe_empty_workflow(_workflow_of(k)))
+    metadata = _audit_metadata("PatientCreation", tenant, ts, _creation_workflow(k))
     return metadata + [
         sql_str(_patient_of(k)),
-        sql_str(random.choice(["White", "Black", "Asian", "Other", None])),
+        sql_str(_pick_race()),
         sql_str(_rand_date()),
-        sql_str(random.choice(_SEXES)),
+        sql_str(_pick_sex()),
         sql_str(random.choice(_USERS)),
         sql_str(_ms_to_iso(ts)),
         sql_int(rand_ts_after(ts)),
         _arr_id_tuples(_rand_identifiers()),
         sql_str(_rand_uuid()),
-        sql_str(random.choice(_ASSURANCE_LEVELS)),
-        sql_str(random.choice(_PATIENT_SOURCES)),
-        sql_str(_location_of(tenant)),
+        sql_str(_pick_assurance()),
+        sql_str(_pick_source("patient_creation_source")),
+        sql_str(_location_of(tenant, "patient_audit_creations")),
     ]
 
 
 def _patient_search_vals(k):
     tenant = _tenant_of(k)
     ts = _near(k, MONTH_MS)
-    metadata = _audit_metadata("PatientSearch", tenant, ts)
-    searched_ids = [random.choice(_PATIENTS) for _ in range(random.randint(0, 5))]
+    metadata = _audit_metadata("PatientSearch", tenant, ts, _unshared_workflow("patient_audit_searches"))
+    searched_ids = [random.choice(_PATIENTS) for _ in range(_count(5, "search_patient_ids_count"))]
     return metadata + [
         _arr_s(searched_ids),
         sql_str(random.choice(_USERS)),
         sql_str(_ms_to_iso(ts)),
         sql_int(rand_ts_after(ts)),
-        sql_str(_location_of(tenant)),
+        sql_str(_location_of(tenant, "patient_audit_searches")),
     ]
 
 
 def _patient_read_vals(k):
     tenant = _tenant_of(k)
     ts = _near(k, MONTH_MS)
-    metadata = _audit_metadata("PatientRead", tenant, ts)
+    metadata = _audit_metadata("PatientRead", tenant, ts, _unshared_workflow("patient_audit_reads"))
     return metadata + [
         sql_str(_patient_of(k)),
         sql_str(random.choice(_USERS)),
         sql_str(_ms_to_iso(ts)),
         sql_int(rand_ts_after(ts)),
         _arr_id_tuples(_rand_identifiers()),
-        sql_str(_location_of(tenant)),
+        sql_str(_location_of(tenant, "patient_audit_reads")),
     ]
 
 
@@ -257,15 +341,15 @@ def _patient_deletion_vals(k):
     # Same (tenant, patient) as the creation of k, so audit_extract can restore the
     # original enrollment source; usually after it, occasionally before.
     ts = _deletion_ts(k)
-    metadata = _audit_metadata("PatientDeletion", tenant, ts)
-    deleted_by = "Data retention policy" if random.random() < 0.10 else random.choice(_USERS)
+    metadata = _audit_metadata("PatientDeletion", tenant, ts, _unshared_workflow("patient_audit_deletions"))
+    deleted_by = _pick_deleted_by()
     return metadata + [
         sql_str(_patient_of(k)),
         sql_str(deleted_by),
         sql_str(_ms_to_iso(ts)),
         sql_int(rand_ts_after(ts)),
         _arr_id_tuples(_rand_identifiers()),
-        sql_str(_location_of(tenant)),
+        sql_str(_location_of(tenant, "patient_audit_deletions")),
     ]
 
 
@@ -284,28 +368,28 @@ def _consent_saved_vals(k):
         sql_str(random.choice(_USERS)),
         sql_str(_ms_to_iso(ts)),
         sql_int(rand_ts_after(ts)),
-        sql_str(_location_of(tenant)),
+        sql_str(_location_of(tenant, "patient_audit_creations")),
     ]
 
 
 def _patient_update_vals(k):
     tenant = _tenant_of(k)
     ts = _near(k, MONTH_MS)
-    demographic_type = random.choices(_UPDATE_DEMOGRAPHIC_TYPES, weights=_UPDATE_DEMOGRAPHIC_WEIGHTS, k=1)[0]
+    demographic_type = _pick_update_type()
     # A ReEnrollment update shares (tenant, workflow) with the face Enrollment of k (arm 7).
     # Any other update gets a fresh random workflow.
-    workflow_id = _workflow_of(k) if demographic_type == "ReEnrollment" else None
+    workflow_id = _workflow_of(k) if demographic_type == "ReEnrollment" else _unshared_workflow("patient_audit_updates")
     metadata = _audit_metadata("PatientUpdate", tenant, ts, workflow_id)
     return metadata + [
         sql_str(_patient_of(k)),
         sql_str(demographic_type),
         sql_str(_rand_uuid()[:12]),   # oldValue
         sql_str(_rand_uuid()[:12]),   # newValue
-        sql_bool(random.random() > 0.5),
+        sql_bool(_pick_is_encrypted()),
         _arr_id_tuples(_rand_identifiers()),
         sql_int(rand_ts_after(ts)),
         sql_str(random.choice(_USERS)),
-        sql_str(_location_of(tenant)),
+        sql_str(_location_of(tenant, "patient_audit_updates")),
     ]
 
 
@@ -323,7 +407,7 @@ def _gen_patient_audit_row():
     event_type = _PAT_AUDIT_MIX.pick()
     k = _pick_entity()
     vals = _PAT_AUDIT_BUILDERS[event_type](k)
-    return event_type, _PAT_AUDIT_COL_MAP[event_type], "(" + ", ".join(vals) + ")"
+    return finish_row("patient_audit_events", event_type, _PAT_AUDIT_COL_MAP[event_type], vals)
 
 
 # ---------------------------------------------------------------------------
@@ -424,12 +508,13 @@ _ACTIVITY_SERVICE = "activity-service"
 
 
 def _activity_metadata(event_type, tenant, ts, workflow_id=None):
-    return _metadata_vals(tenant, event_type, event_type, _ACTIVITY_SERVICE, ts, workflow_id)
+    return _metadata_vals(tenant, event_type, event_type, _ACTIVITY_SERVICE, ts, workflow_id,
+                          source_table("activity_events", event_type))
 
 
-def _random_or_empty_workflow():
+def _random_or_empty_workflow(table):
     """A fresh workflow id, or '' for the few events the source leaves without one."""
-    return _maybe_empty_workflow(_rand_uuid())
+    return _maybe_empty_workflow(_rand_uuid(), table)
 
 
 def _match_vals(matched, patient_id=None):
@@ -444,13 +529,16 @@ def _match_vals(matched, patient_id=None):
 
 
 def _rand_identifier_pair():
+    if active_profile() is not None:
+        return _profile_identifier()
     return random.choice(_IDENTIFIER_TAGS), _rand_uuid()[:8]
 
 
-def _act_matches(k, n_max=3):
+def _act_matches(k, shape, n_max=3):
     """Matches for entity k: the patient of k first (so identification activity attaches to a
-    patient of this tenant), then random others."""
-    n = random.randint(0, n_max)
+    patient of this tenant), then random others. `shape` names the profile's distribution of
+    the match count."""
+    n = _count(n_max, shape)
     out = []
     for i in range(n):
         pid = _patient_of(k) if i == 0 else random.choice(_PATIENTS)
@@ -467,16 +555,16 @@ def _pre_enroll_identification_vals(k):
     # match (SuccessWithDuplicateFound / DuplicateFound); the rest have none ('').
     ts = _near(k)
     metadata = _activity_metadata("PreEnrollIdentification", tenant, ts,
-                                  _maybe_empty_workflow(_workflow_of(k)))
+                                  _maybe_empty_workflow(_workflow_of(k), "activity_pre_enroll_identifications"))
     id_tag, id_value = _rand_identifier_pair()
-    has_match = random.random() < 0.25
+    has_match = _chance(0.25, "pre_enroll_has_match")
     return metadata + [
         sql_str(_rand_date()),
         sql_str(random.choice(_USERS)),
         sql_str(_ms_to_iso(ts)),
         sql_int(rand_ts_after(ts)),
-        sql_str(random.choice(_PATIENT_SOURCES)),
-        sql_str(_location_of(tenant)),
+        sql_str(_pick_source("pre_enroll_source")),
+        sql_str(_location_of(tenant, "activity_pre_enroll_identifications")),
         sql_str(id_tag),
         sql_str(id_value),
     ] + _match_vals(has_match)
@@ -485,16 +573,16 @@ def _pre_enroll_identification_vals(k):
 def _identification_vals(k):
     tenant = _tenant_of(k)
     ts = _near(k, MONTH_MS)
-    metadata = _activity_metadata("Identification", tenant, ts, _random_or_empty_workflow())
-    matches = _act_matches(k)
+    metadata = _activity_metadata("Identification", tenant, ts, _random_or_empty_workflow("activity_identifications"))
+    matches = _act_matches(k, "identification_matches_count")
     return metadata + [
         _arr_act_matches(matches),
         sql_str(random.choice(_USERS)),
         sql_str(_ms_to_iso(ts)),
         sql_str(_rand_date()),
         sql_int(rand_ts_after(ts)),
-        sql_str(random.choice(_PATIENT_SOURCES)),
-        sql_str(_location_of(tenant)),
+        sql_str(_pick_source("identification_source")),
+        sql_str(_location_of(tenant, "activity_identifications")),
     ]
 
 
@@ -502,34 +590,42 @@ def _verification_vals(k):
     tenant = _tenant_of(k)
     patient = _patient_of(k)
     ts = _near(k, MONTH_MS)
-    metadata = _activity_metadata("Verification", tenant, ts, _random_or_empty_workflow())
+    metadata = _activity_metadata("Verification", tenant, ts, _random_or_empty_workflow("activity_verifications"))
     id_tag, id_value = _rand_identifier_pair()
-    matched = random.random() < 0.85
+    matched = _chance(0.85, "verification_has_match")
     return metadata + [
         sql_str(patient),
         sql_str(random.choice(_USERS)),
         sql_str(_ms_to_iso(ts)),
         sql_int(rand_ts_after(ts)),
-        sql_str(random.choice(_PATIENT_SOURCES)),
-        sql_str(_location_of(tenant)),
+        sql_str(_pick_source("verification_source")),
+        sql_str(_location_of(tenant, "activity_verifications")),
         sql_str(id_tag),
         sql_str(id_value),
     ] + _match_vals(matched, patient)
 
 
+def _pick_demographic_types():
+    profile = active_profile()
+    if profile is None:
+        return random.sample(_DEMOGRAPHIC_TYPES, random.randint(1, 3))
+    return list(profile.demographic_types[profile.pick_shape("demographic_types")])
+
+
 def _demographic_identification_vals(k):
     tenant = _tenant_of(k)
     ts = _near(k, MONTH_MS)
-    metadata = _activity_metadata("DemographicIdentification", tenant, ts, _random_or_empty_workflow())
-    demographic_types = random.sample(_DEMOGRAPHIC_TYPES, random.randint(1, 3))
+    metadata = _activity_metadata("DemographicIdentification", tenant, ts,
+                                  _random_or_empty_workflow("activity_demographic_identifications"))
+    demographic_types = _pick_demographic_types()
     matched = random.random() < 0.8
     return metadata + [
         _arr_s(demographic_types),
         sql_str(random.choice(_USERS)),
         sql_str(_ms_to_iso(ts)),
         sql_int(rand_ts_after(ts)),
-        sql_str(random.choice(_PATIENT_SOURCES)),
-        sql_str(_location_of(tenant)),
+        sql_str(_pick_source("identification_source")),
+        sql_str(_location_of(tenant, "activity_demographic_identifications")),
     ] + _match_vals(matched, _patient_of(k))
 
 
@@ -544,7 +640,7 @@ def _pre_demographics_update_verification_vals(k):
         sql_str(random.choice(_USERS)),
         sql_str(_ms_to_iso(ts)),
         sql_int(rand_ts_after(ts)),
-        sql_str(random.choice(_PATIENT_SOURCES)),
+        sql_str(_pick_source("identification_source")),
         sql_str(id_tag),
         sql_str(id_value),
     ] + _match_vals(True, patient)
@@ -553,15 +649,16 @@ def _pre_demographics_update_verification_vals(k):
 def _emergency_search_vals(k):
     tenant = _tenant_of(k)
     ts = _near(k, MONTH_MS)
-    metadata = _activity_metadata("EmergencySearch", tenant, ts, _random_or_empty_workflow())
-    matches = _act_matches(k)
+    metadata = _activity_metadata("EmergencySearch", tenant, ts,
+                                  _random_or_empty_workflow("activity_emergency_searches"))
+    matches = _act_matches(k, "emergency_matches_count")
     return metadata + [
         _arr_act_matches(matches),
         sql_str(random.choice(_USERS)),
         sql_str(_ms_to_iso(ts)),
         sql_int(rand_ts_after(ts)),
-        sql_str(random.choice(_PATIENT_SOURCES)),
-        sql_str(_location_of(tenant)),
+        sql_str(_pick_source("identification_source")),
+        sql_str(_location_of(tenant, "activity_emergency_searches")),
     ]
 
 
@@ -591,7 +688,7 @@ def _gen_activity_row():
     event_type = _ACTIVITY_MIX.pick()
     k = _pick_entity()
     vals = _ACT_BUILDERS[event_type](k)
-    return event_type, _ACT_COL_MAP[event_type], "(" + ", ".join(vals) + ")"
+    return finish_row("activity_events", event_type, _ACT_COL_MAP[event_type], vals)
 
 
 # ---------------------------------------------------------------------------
@@ -613,19 +710,28 @@ def _gen_data_import_row():
     k = _pick_entity()
     ts = _near(k, MONTH_MS)
     metadata = _metadata_vals(_tenant_of(k), "DataImportProcessingResult", "DataImportProcessingResult",
-                              "data-import-service", ts)
-    result = random.choice(_IMPORT_RESULTS)
-    detail = "Duplicate patient record detected" if result == "DUPLICATE" else ""
+                              "data-import-service", ts, table=source_table("data_import_events", "DataImportProcessingResult"))
+    profile = active_profile()
+    if profile is None:
+        result = random.choice(_IMPORT_RESULTS)
+        detail = "Duplicate patient record detected" if result == "DUPLICATE" else ""
+        patient, job = _patient_of(k), None    # the job id is drawn in its column position below
+    else:
+        result = profile.pick("data_import_result")
+        detail = f'{{"DUPLICATES_FOUND":"{_rand_uuid()}"}}' if result == "duplicate-found" else None
+        patient = None if random.random() < profile.null_import_patient else _patient_of(k)
+        # A job is one tenant's run of imports; entities in the same block of k share one.
+        job = _derived_uuid(_NS_IMPORT_JOB, (k // profile.import_job_size) * 4096 + profile.tenant_index(k))
     vals = metadata + [
         sql_str(_rand_uuid()),                                      # fhirResourceId
-        sql_str(_patient_of(k)),
+        sql_str(patient),
         _arr_id_tuples(_rand_identifiers(random.randint(1, 4))),
         sql_str(result),
         sql_str(detail),
-        sql_str(_rand_uuid()),                                      # import_job_id
+        sql_str(_rand_uuid() if job is None else job),              # import_job_id
         sql_int(rand_ts_after(ts)),
     ]
-    return "DataImportProcessingResult", _DATA_IMPORT_COLS, "(" + ", ".join(vals) + ")"
+    return finish_row("data_import_events", "DataImportProcessingResult", _DATA_IMPORT_COLS, vals)
 
 
 # ---------------------------------------------------------------------------
@@ -705,34 +811,46 @@ _FACE_BIO_SERVICE = "face-biometric-service"
 
 
 def _face_bio_metadata(event_type, tenant, ts, workflow_id=None):
-    return _metadata_vals(tenant, event_type, event_type, _FACE_BIO_SERVICE, ts, workflow_id)
+    return _metadata_vals(tenant, event_type, event_type, _FACE_BIO_SERVICE, ts, workflow_id,
+                          source_table("face_biometric_events", event_type))
 
 
 # One builder per event type. Each takes the entity index k and returns the event's values in
 # the order of its _FB_*_COLS tuple.
 
+def _enrollment_source():
+    if active_profile() is None:
+        return "patient" if random.random() < 0.85 else "registrar"
+    return _profile_pick("face_enrollment_source")
+
+
 def _enrollment_vals(k):
     # (tenant, user, authenticator, catalog) is what 00050 matches deletions on; the
     # workflow is shared with a ReEnrollment PatientUpdate of the same k (arm 7).
     ts = _near(k)
-    metadata = _face_bio_metadata("Enrollment", _tenant_of(k), ts, _maybe_empty_workflow(_workflow_of(k)))
+    metadata = _face_bio_metadata("Enrollment", _tenant_of(k), ts,
+                                  _maybe_empty_workflow(_workflow_of(k), "face_biometric_enrollments"))
+    authenticator, catalog = _authenticator_of(k), _catalog_of(k, random.randint(0, 1))
+    profile = active_profile()
+    if profile is not None and random.random() < profile.null_authenticator:
+        authenticator = catalog = None      # enrollments the source recorded without either
     return metadata + [
         sql_str(_user_of(k)),
-        sql_str(_authenticator_of(k)),
-        sql_str(_catalog_of(k, random.randint(0, 1))),
+        sql_str(authenticator),
+        sql_str(catalog),
         sql_str(random.choice(_USERS)),
         sql_str(_ms_to_iso(ts)),
         sql_int(rand_ts_after(ts)),
         sql_str(_rand_uuid()),
         # ActiveTenants (00045) needs source = 'patient'; a minority use another source
         # so the Registrar mapping of ReEnrollment (arm 7) is exercised too.
-        sql_str("patient" if random.random() < 0.85 else "registrar"),
+        sql_str(_enrollment_source()),
     ] + _capture_vals()
 
 
 def _face_identification_vals(k):
     ts = _near(k, MONTH_MS)
-    metadata = _face_bio_metadata("Identification", _tenant_of(k), ts)
+    metadata = _face_bio_metadata("Identification", _tenant_of(k), ts, _unshared_workflow("face_biometric_identifications"))
     matches = [(_rand_uuid(), _rand_uuid(), _rand_uuid(), _match_score())
                for _ in range(random.randint(0, 3))]
     return metadata + [
@@ -745,7 +863,7 @@ def _face_identification_vals(k):
 
 def _face_verification_vals(k):
     ts = _near(k, MONTH_MS)
-    metadata = _face_bio_metadata("Verification", _tenant_of(k), ts)
+    metadata = _face_bio_metadata("Verification", _tenant_of(k), ts, _unshared_workflow("face_biometric_verifications"))
     return metadata + [
         sql_str(_user_of(k)),
         sql_str(random.choice(_USERS)),
@@ -762,7 +880,7 @@ def _face_deletion_vals(k):
     # Same identifiers as an Enrollment of k. A deletion removes one catalog, so a user
     # enrolled in two catalogs is only fully deleted once both are deleted (00050).
     ts = _deletion_ts(k)
-    metadata = _face_bio_metadata("Deletion", _tenant_of(k), ts)
+    metadata = _face_bio_metadata("Deletion", _tenant_of(k), ts, _unshared_workflow("face_biometric_deletions"))
     return metadata + [
         sql_str(_user_of(k)),
         sql_str(_authenticator_of(k)),
@@ -792,7 +910,7 @@ def _gen_face_biometric_row():
     event_type = _FACE_BIO_MIX.pick()
     k = _pick_entity()
     vals = _FB_BUILDERS[event_type](k)
-    return event_type, _FB_COL_MAP[event_type], "(" + ", ".join(vals) + ")"
+    return finish_row("face_biometric_events", event_type, _FB_COL_MAP[event_type], vals)
 
 
 # ---------------------------------------------------------------------------
@@ -826,7 +944,8 @@ def _gen_config_audit_row():
     tenant = random.choice(_TENANTS)
     ts = rand_ts()
     metadata = _metadata_vals(tenant, "ConfigurationSnapshot", "ConfigurationSnapshot",
-                              "configuration-audit-service", ts)
+                              "configuration-audit-service", ts,
+                              table=source_table("configuration_audit_events", "ConfigurationSnapshot"))
     action = random.choice(_CONFIG_ACTIONS)
     name = random.choice(_CONFIG_NAMES)
     value = _config_value(name)
@@ -837,7 +956,7 @@ def _gen_config_audit_row():
         sql_int(rand_ts_after(ts)),
         sql_str(random.choice(_USERS)),
     ]
-    return "ConfigurationSnapshot", _CONFIG_AUDIT_COLS, "(" + ", ".join(vals) + ")"
+    return finish_row("configuration_audit_events", "ConfigurationSnapshot", _CONFIG_AUDIT_COLS, vals)
 
 
 # ---------------------------------------------------------------------------
@@ -916,7 +1035,8 @@ _HL7_COLS = _METADATA_COLS + (
 def _gen_hl7_row():
     k = _pick_entity()
     ts = _near(k, MONTH_MS)
-    metadata = _metadata_vals(_tenant_of(k), "PhotoUpload", "PhotoUpload", "hl7-outbound-service", ts)
+    metadata = _metadata_vals(_tenant_of(k), "PhotoUpload", "PhotoUpload", "hl7-outbound-service", ts,
+                              table=source_table("hl7_outbound_events", "PhotoUpload"))
     updated_ts = rand_ts_after(ts)
     errored = random.random() < 0.05
     processed = (not errored) and random.random() > 0.02
@@ -934,7 +1054,7 @@ def _gen_hl7_row():
         sql_str(_patient_of(k)),
         sql_bool(processed),
     ]
-    return "PhotoUpload", _HL7_COLS, "(" + ", ".join(vals) + ")"
+    return finish_row("hl7_outbound_events", "PhotoUpload", _HL7_COLS, vals)
 
 
 # ---------------------------------------------------------------------------
@@ -955,12 +1075,37 @@ def _reset_location_seq() -> None:
     _location_seq = 0
 
 
+def _profile_location_row(i):
+    """Location i of the profile's pool: mostly archived, created inside the timeline."""
+    profile = active_profile()
+    owner = _LOCATION_TENANT[i]
+    span_days = (profile.window_end_ms - profile.window_start_ms) // DAY_MS - 1
+    created = _ms_to_iso(profile.window_start_ms + (i * 7919 % span_days) * DAY_MS)
+    created = created.replace("T", " ").replace("Z", ".000000000")
+    modified = i % 5 == 0
+    vals = [
+        sql_str(_TENANTS[owner]),
+        sql_str(_LOCATIONS[i]),
+        "NULL" if random.random() < profile.null_external_id else sql_str(f"ext-{i:06d}"),
+        sql_str(f"{random.choice(_LOCATION_NAMES)} {i - profile.location_starts[owner] + 1}"),
+        sql_str(f'{{"timezone": "America/New_York", "floor": {i % 9}}}'),
+        sql_bool(random.random() < profile.archived_share),
+        sql_str("ipa-import"),
+        sql_str(created),
+        sql_str("ipa-import") if modified else "NULL",
+        sql_str(created) if modified else "NULL",
+    ]
+    return "Location", _LOCATION_COLS, "(" + ", ".join(vals) + ")"
+
+
 def _gen_location_row():
     """Emits each (tenant, id) once, in order; the event generators draw location_id from the
     same per-tenant slice, so every event location resolves. Fixed at len(_LOCATIONS) rows."""
     global _location_seq
     i = _location_seq % len(_LOCATIONS)
     _location_seq += 1
+    if active_profile() is not None:
+        return _profile_location_row(i)
     tenant = _TENANTS[i // _LOCATIONS_PER_TENANT]
     # One of 1000 consecutive days from 2021-01-01 (to 2023-09), as a DateTime64(9) literal.
     created_iso = _ms_to_iso(_TS_MIN_MS + (i % 1000) * DAY_MS)
@@ -1015,9 +1160,15 @@ def _gen_idv_row():
     k = _pick_entity()
     tenant = _tenant_of(k)
     occurred = _near(k, MONTH_MS)
-    template = random.choices(_IDV_TEMPLATES, _IDV_TEMPLATE_WEIGHTS)[0]
-    env = "sandbox" if random.random() < _IDV_SANDBOX_RATE else "prod"
-    state = random.choices(_IDV_FINAL_STATES, _IDV_FINAL_WEIGHTS)[0]
+    profile = active_profile()
+    if profile is None:
+        template = random.choices(_IDV_TEMPLATES, _IDV_TEMPLATE_WEIGHTS)[0]
+        env = "sandbox" if random.random() < _IDV_SANDBOX_RATE else "prod"
+        state = random.choices(_IDV_FINAL_STATES, _IDV_FINAL_WEIGHTS)[0]
+    else:
+        template = profile.pick("idv_template_type")
+        env = profile.pick("idv_vendor_environment")
+        state = profile.pick("idv_status")
 
     # A finished inquiry: the completion event, whose name and action type agree.
     event_type, event_name, action_type = "inquiryCompleted", f"inquiry:{state}", state
@@ -1074,3 +1225,31 @@ OPT_IN_TABLES = {"idv_proofing_events_silver_mv"}
 
 # Reference data, not event volume: one row per (tenant, location), whatever --rows says.
 FIXED_ROWS = {"locations": len(_LOCATIONS)}
+
+
+# ---------------------------------------------------------------------------
+# Profile mode
+# ---------------------------------------------------------------------------
+
+def apply_profile(path, prefix, end_date=None):
+    """Shape every table's generator after the profile file at `path` (see ipa_profile.py).
+    Raises ipa_profile.ProfileError, with the built-in distributions restored, if the profile
+    is unusable. Returns the Profile."""
+    try:
+        data = ipa_profile.load_profile(path)
+        profile = _apply_profile_state(data, prefix, end_date)
+        _ACTIVITY_MIX.reset(profile.mix_for("activity_events", _ACTIVITY_MIX.initial))
+        _PAT_AUDIT_MIX.reset(profile.mix_for("patient_audit_events", _PAT_AUDIT_MIX.initial))
+    except ipa_profile.ProfileError:
+        clear_profile(prefix)
+        raise
+    FIXED_ROWS["locations"] = len(_LOCATIONS)
+    return profile
+
+
+def clear_profile(prefix="tenant_"):
+    """Restore the built-in tenants, locations, timeline and event mixes."""
+    _clear_profile_state(prefix)
+    _ACTIVITY_MIX.reset(_ACTIVITY_MIX.initial)
+    _PAT_AUDIT_MIX.reset(_PAT_AUDIT_MIX.initial)
+    FIXED_ROWS["locations"] = len(_LOCATIONS)
