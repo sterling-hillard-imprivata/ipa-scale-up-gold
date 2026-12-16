@@ -1,0 +1,215 @@
+{
+ "metadata_sources": {
+  "VERSION": "metadata_version",
+  "EVENT_ID": "metadata_eventId",
+  "TENANT_ID": "metadata_tenantId",
+  "ACTOR_USER_ID": "metadata_actorUserId",
+  "EVENT_NAME": "metadata_eventName",
+  "ACTION_TYPE": "metadata_actionType",
+  "OCCURRED_AT": "metadata_occurredAt",
+  "WORKFLOW_ID": "metadata_workflowId",
+  "SERVICE_NAME": "metadata_serviceName"
+ },
+ "entries": [
+  {
+   "source": "patient_audit_creations",
+   "bronze_table": "patient_audit_events",
+   "variant": "PatientCreation",
+   "prefix": "patientCreated_",
+   "default": true
+  },
+  {
+   "source": "patient_audit_searches",
+   "bronze_table": "patient_audit_events",
+   "variant": "PatientSearch",
+   "prefix": "patientSearched_",
+   "default": true
+  },
+  {
+   "source": "patient_audit_reads",
+   "bronze_table": "patient_audit_events",
+   "variant": "PatientRead",
+   "prefix": "patientRead_",
+   "default": true
+  },
+  {
+   "source": "patient_audit_deletions",
+   "bronze_table": "patient_audit_events",
+   "variant": "PatientDeletion",
+   "prefix": "patientDeleted_",
+   "default": true
+  },
+  {
+   "source": "patient_audit_updates",
+   "bronze_table": "patient_audit_events",
+   "variant": "PatientUpdate",
+   "prefix": "patientUpdated_",
+   "default": true
+  },
+  {
+   "source": "patient_audit_consent_saves",
+   "bronze_table": "patient_audit_events",
+   "variant": "ConsentSaved",
+   "prefix": "consentSaved_",
+   "default": false,
+   "names": [
+    "consent_saves"
+   ],
+   "column_aliases": {
+    "consentSaved_version": "CONSENT_VERSION"
+   },
+   "off_reason": "holds first names, last names and emails of patients"
+  },
+  {
+   "source": "activity_pre_enroll_identifications",
+   "bronze_table": "activity_events",
+   "variant": "PreEnrollIdentification",
+   "prefix": "preEnrollIdentification_",
+   "default": true
+  },
+  {
+   "source": "activity_identifications",
+   "bronze_table": "activity_events",
+   "variant": "Identification",
+   "prefix": "identification_",
+   "default": true
+  },
+  {
+   "source": "activity_verifications",
+   "bronze_table": "activity_events",
+   "variant": "Verification",
+   "prefix": "verification_",
+   "default": true
+  },
+  {
+   "source": "activity_demographic_identifications",
+   "bronze_table": "activity_events",
+   "variant": "DemographicIdentification",
+   "prefix": "demographicIdentification_",
+   "default": true
+  },
+  {
+   "source": "activity_emergency_searches",
+   "bronze_table": "activity_events",
+   "variant": "EmergencySearch",
+   "prefix": "emergencySearch_",
+   "default": true
+  },
+  {
+   "source": "activity_pre_demographics_update_verifications",
+   "bronze_table": "activity_events",
+   "variant": "PreDemographicsUpdateVerification",
+   "prefix": "preDemographicsUpdateVerification_",
+   "default": false,
+   "off_reason": "is read by no view"
+  },
+  {
+   "source": "data_import_processing_result",
+   "bronze_table": "data_import_events",
+   "variant": "DataImportProcessingResult",
+   "prefix": "dataImportProcessingResult_",
+   "default": true
+  },
+  {
+   "source": "face_biometric_enrollments",
+   "bronze_table": "face_biometric_events",
+   "variant": "Enrollment",
+   "prefix": "enrollment_",
+   "default": true
+  },
+  {
+   "source": "face_biometric_deletions",
+   "bronze_table": "face_biometric_events",
+   "variant": "Deletion",
+   "prefix": "deletion_",
+   "default": true
+  },
+  {
+   "source": "face_biometric_identifications",
+   "bronze_table": "face_biometric_events",
+   "variant": "Identification",
+   "prefix": "identification_",
+   "default": false,
+   "off_reason": "is read by no view"
+  },
+  {
+   "source": "face_biometric_verifications",
+   "bronze_table": "face_biometric_events",
+   "variant": "Verification",
+   "prefix": "verification_",
+   "default": false,
+   "off_reason": "is read by no view"
+  },
+  {
+   "source": "face_biometric_paravision_face_analyze_results",
+   "bronze_table": "face_biometric_events",
+   "variant": "AnalysisResult",
+   "prefix": "analysisResult_",
+   "default": false,
+   "off_reason": "is read by no view",
+   "action_type": "ParavisionFaceAnalyzeResult",
+   "column_aliases": {
+    "analysisResult_livenessProbability": "LIVENESS",
+    "analysisResult_realnessProbability": "REALNESS"
+   }
+  },
+  {
+   "source": "configuration_audit",
+   "bronze_table": "configuration_audit_events",
+   "variant": "ConfigurationSnapshot",
+   "prefix": "configurationSnapshot_",
+   "default": true,
+   "column_aliases": {
+    "configurationSnapshot_triggredBy": "TRIGGERED_BY"
+   },
+   "row_filter": {
+    "column": "NAME",
+    "equals": "custom-settings",
+    "lifted_by": "all_config"
+   },
+   "json_string_columns": [
+    "VALUE"
+   ]
+  },
+  {
+   "source": "hl7_outbound_photo_uploads",
+   "bronze_table": "hl7_outbound_events",
+   "variant": "PhotoUpload",
+   "prefix": "photo_upload_",
+   "default": true
+  },
+  {
+   "source": "face_biometric_photos",
+   "bronze_table": "photo_events",
+   "variant": "PhotoAdded",
+   "prefix": "photoAdded_",
+   "default": false,
+   "off_reason": "is read by no view"
+  }
+ ],
+ "locations": {
+  "source": "locations",
+  "table": "locations",
+  "variant": "Location",
+  "column_sources": {
+   "tenant_id": "TENANT_ID",
+   "id": "ID",
+   "external_id": "EXTERNAL_ID",
+   "name": "NAME",
+   "metadata": "METADATA",
+   "is_archived": "IS_ARCHIVED",
+   "created_by": "CREATED_BY",
+   "created_at": "CREATED_TIMESTAMP",
+   "modified_by": "MODIFIED_BY",
+   "modified_at": "MODIFIED_TIMESTAMP"
+  },
+  "left_to_default": [
+   "loaded_at"
+  ]
+ },
+ "idv": {
+  "source": "id_proofing_inquiries",
+  "table": "idv_proofing_events_silver_mv",
+  "variant": "inquiryCompleted"
+ }
+}
