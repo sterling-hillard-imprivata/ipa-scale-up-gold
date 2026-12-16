@@ -8,7 +8,7 @@ asserts that every gold view returns the rows its arms and branches should produ
 Nothing is sent to a server; the working database is deleted afterwards.
 
 Usage:
-    python local_check.py                         # 20k rows per table, ./clickhouse binary
+    python local_check.py                         # 20k rows per table, clickhouse binary at the repository root
     python local_check.py --rows 100000 --keep    # bigger run, keep the database for poking
     python local_check.py --migrations <dir> --clickhouse <path>
 
@@ -30,8 +30,9 @@ from table_generators import TABLES
 from view_checks import CHECKS, IDV_CHECKS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(HERE)
 DEFAULT_MIGRATIONS = os.path.normpath(os.path.join(
-    HERE, "..", "..", "..", "infra", "helm", "ch-schema-manager", "migrations"))
+    HERE, "..", "..", "..", "..", "infra", "helm", "ch-schema-manager", "migrations"))
 
 # Bronze and Silver/Gold migrations that depend only on patient_secure and icp_idv (00029 and 00033
 # alter other products' tables). 00036 and 00037 are another product's table, and 00044 drops a
@@ -160,12 +161,13 @@ def main():
     ap.add_argument("--tenant-prefix", default="tenant_", help="passed to generate_data.py")
     ap.add_argument("--profile", default=None, help="passed to generate_data.py (data shaped after the real data)")
     ap.add_argument("--migrations", default=DEFAULT_MIGRATIONS)
-    ap.add_argument("--clickhouse", default=os.path.join(HERE, "clickhouse"))
+    ap.add_argument("--clickhouse", default=os.path.join(REPO_ROOT, "clickhouse"))
     ap.add_argument("--keep", action="store_true", help="keep the working directory and print its path")
     args = ap.parse_args()
 
     if not os.path.isfile(args.clickhouse) or not os.access(args.clickhouse, os.X_OK):
-        sys.exit(f"ERROR: clickhouse binary not found or not executable: {args.clickhouse}")
+        sys.exit(f"ERROR: clickhouse binary not found or not executable: {args.clickhouse} "
+                 "(by default it is looked for at the repository root; pass --clickhouse <path> to use another)")
     if not os.path.isdir(args.migrations):
         sys.exit(f"ERROR: migrations directory not found: {args.migrations}")
 

@@ -15,7 +15,7 @@ service account / base64 / other) unless the value is in _KEEP_LABELS. Check the
 committing it.
 
 Usage:
-    python profile_snowflake.py --tables-dir ../snowflake_tables_int --output snowflake_profile.json
+    python profile_snowflake.py --tables-dir ../../snowflake_tables_int --output snowflake_profile.json
 
 Needs the `duckdb` command-line binary on PATH. Each query is a separate duckdb process, so
 memory stays bounded by --memory-limit; the 1.5 GB face_biometric_enrollments.csv is scanned

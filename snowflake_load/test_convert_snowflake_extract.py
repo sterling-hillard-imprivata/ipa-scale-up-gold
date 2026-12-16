@@ -26,6 +26,8 @@ import convert_snowflake_extract as conv
 from convert_snowflake_extract import ConversionError, NULL
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(HERE)
+LOADER = os.path.join(REPO_ROOT, "common", "load_clickhouse.py")
 MAPPING, SCHEMA = conv.load_config(os.path.join(HERE, "snowflake_extract_mapping.json"),
                                    os.path.join(HERE, "bronze_schema.json"))
 
@@ -710,16 +712,18 @@ class TestSelection(Workspace):
         self.assertIn("--exclude", message)
 
     def test_an_output_directory_inside_the_repository_is_refused(self):
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
-            conv.main(["--input-dir", self.input_dir, "--output-dir", os.path.join(HERE, "converted-here")])
-        self.assertIn("--output-dir is inside the repository", err.getvalue())
-        self.assertFalse(os.path.exists(os.path.join(HERE, "converted-here")))
+        # both inside this folder and elsewhere in the repository, e.g. next to the other feature
+        for inside in (HERE, REPO_ROOT):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+                conv.main(["--input-dir", self.input_dir, "--output-dir", os.path.join(inside, "converted-here")])
+            self.assertIn("--output-dir is inside the repository", err.getvalue())
+            self.assertFalse(os.path.exists(os.path.join(inside, "converted-here")))
 
     def test_the_default_output_directory_is_outside_the_repository_and_ignored_anyway(self):
-        self.assertFalse(os.path.abspath(conv.DEFAULT_OUTPUT_DIR).startswith(HERE + os.sep))
+        self.assertFalse(os.path.abspath(conv.DEFAULT_OUTPUT_DIR).startswith(REPO_ROOT + os.sep))
         for path in ["snowflake-bronze-converted/x.csv.gz", "converted/x.csv.gz", "anything__Variant.csv.gz"]:
-            result = subprocess.run(["git", "check-ignore", "-q", path], cwd=HERE)
+            result = subprocess.run(["git", "check-ignore", "-q", path], cwd=REPO_ROOT)
             self.assertEqual(result.returncode, 0, path)
 
 
@@ -847,7 +851,7 @@ class TestRoundTrip(Workspace):
         return [line.split("\t") for line in self.ch.query(sql + " FORMAT TSVRaw").splitlines()]
 
     def load(self):
-        result = subprocess.run([sys.executable, os.path.join(HERE, "load_clickhouse.py"), "--host", "127.0.0.1",
+        result = subprocess.run([sys.executable, LOADER, "--host", "127.0.0.1",
                                  "--port", str(self.ch.port), "--no-secure", "--user", "default",
                                  "--database", "patient_secure", "--input-dir", self.output_dir],
                                 capture_output=True, text=True)
