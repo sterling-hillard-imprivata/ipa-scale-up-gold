@@ -23,7 +23,7 @@ Scripts are plain scripts, not packages: `cd` into a folder and run them from th
 ## Tests
 
 ```
-./run_tests.sh                                   # all three folders, fails if any fails
+./run_tests.sh                                   # all three folders and the README command check; fails if any fails
 cd synthetic && python3 -m unittest discover     # one folder (likewise common, snowflake_load)
 ```
 
