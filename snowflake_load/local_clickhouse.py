@@ -25,7 +25,7 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MIGRATIONS = os.path.normpath(os.path.join(
-    HERE, "..", "..", "..", "infra", "helm", "ch-schema-manager", "migrations"))
+    HERE, "..", "..", "..", "..", "infra", "helm", "ch-schema-manager", "migrations"))
 DEFAULT_IMAGE = os.environ.get("CH_IMAGE", "clickhouse-with-goose:ci-test")
 
 # The migrations that create the Bronze tables and patient_secure.locations (00002 and 00020 create

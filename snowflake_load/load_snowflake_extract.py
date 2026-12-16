@@ -27,10 +27,14 @@ import sys
 import tempfile
 import time
 
-import load_clickhouse
-from convert_snowflake_extract import mask
-
 HERE = os.path.dirname(os.path.abspath(__file__))
+# The HTTPS loader is shared with the synthetic-data feature and lives in ../common.
+COMMON = os.path.join(os.path.dirname(HERE), "common")
+sys.path.insert(0, COMMON)
+
+import load_clickhouse  # noqa: E402
+from convert_snowflake_extract import mask  # noqa: E402
+
 DEFAULT_WORK_DIR = os.path.join(tempfile.gettempdir(), "snowflake-bronze-converted")
 DATABASE = "patient_secure"
 
@@ -158,7 +162,7 @@ def print_plan(report, expected, before):
 
 
 def _run_loader(args, settings, work_dir, table, dry_run) -> subprocess.CompletedProcess:
-    cmd = [sys.executable, os.path.join(HERE, "load_clickhouse.py"), "--host", settings["host"],
+    cmd = [sys.executable, os.path.join(COMMON, "load_clickhouse.py"), "--host", settings["host"],
            "--port", str(settings["port"]), "--user", settings["user"], "--database", DATABASE,
            "--input-dir", work_dir, "--tables", table]
     if not settings["secure"]:

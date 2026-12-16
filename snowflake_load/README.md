@@ -1,102 +1,14 @@
-## IPA load testing ## 
-The goal is to do load testing
+# Snowflake extract loading
 
-We want to do the steps BUT instead of for kafka-generator, we want to make sql queries to put into ClickHouse 
-- download all proto schemas into kafka-generator
-- update kafka-generator to generate IPA events
-- build a direct-to-db batch feature for generator?
-- update generator to use sampling of data for more realistic generator
-- add a manual mode to kafka-generator to send one-off events to kakfa
-
-
-
-
-## Topic to Table Mapping
-astra-ps-patient-audit-events-v2 = patient_audit_events
-astra-ps-activity-events = activity_events
-astra-pa-data-import-events = data_import_events
-astra-ps-face-biometric-events-v2 = face_biometric_events
-astra-ps-configuration-audit-events = configuration_audit_events
-astra-ps-photo-events-v2 = photo_events
-astra-ps-outbound-events = hl7_outbound_events
-
-
-## Profile mode
-
-By default the generator draws from built-in distributions. With `--profile` it draws from an
-aggregate profile of the real Snowflake integration data, so volume tests see realistic tenant
-skew, timelines, null rates and vocabularies.
-
-```
-# 1. (re)build the profile from the downloaded Snowflake CSV extracts; needs the duckdb CLI, ~1 min
-python3 -I profile_snowflake.py --tables-dir ../snowflake_tables_int --output snowflake_profile.json \
-    --memory-limit 2GB --threads 3
-
-# 2. generate with it
-python generate_data.py --profile snowflake_profile.json --rows 1000000
-python generate_data.py --profile snowflake_profile.json --end-date 2026-06-30   # end the timeline earlier
-python local_check.py --profile snowflake_profile.json                            # run the view checks on it
-```
-
-The profile is aggregates only (counts, rates, quantiles, rank-ordered tenant shares, product
-vocabulary). It holds no tenant, patient, user, workflow or location id, no email and no name;
-free-text columns are reduced to a class (`<uuid>`, `<email>`, `<base64>`, ...) which the
-generator replaces with a synthetic value. Check it before committing a regenerated one. A
-profile that is missing, not JSON, the wrong version or lacking a key is an error that names the
-key; there is no fallback to the built-in distributions. Without `--profile` the output is
-unchanged.
-
-Modelled:
-- One shared tenant space of ~1,400 tenants, heaviest first, weighted by the mean of the
-  patient-audit, patient-read and activity-event concentrations (top tenant about half the rows, top 10
-  about 98%).
-- Timeline from the first to the last day in the data (Feb 2024 to the profile's last day),
-  weighted by month.
-- Empty-workflow rate and null-location rate per source table (deletions 76% empty workflow;
-  96-100% of events carry no location), creations sharing a workflow with a pre-enroll about 59%
-  of the time, deletions never before their creation and mostly the same day.
-- Event mixes for activity and patient-audit events; categories (creation source with lowercase
-  `registrar` dominant, sex, race, assurance, deleted-by, update types incl. `Photo` and
-  `ReEnrollment`, face enrollment source, import results, ID-proofing templates and status);
-  identifier, match and demographic-type shapes.
-- Message metadata per source table: the real `version`, `eventName` (the category, e.g.
-  `PatientAudit`, not the action type), `serviceName` (e.g. `pspatient`, `psfacebiometric`) and
-  the always-empty `actorUserId`. Variants with no real counterpart (`WorkflowStarted`, photo
-  events) keep the built-in values.
-- Nullable columns left empty at their real rate (`created_by`, `created_at`, `read_at`,
-  `searched_by`/`searched_at`, `deleted_at`, `old_value`/`new_value`, `consent_id`, per source
-  table), and the empty-workflow rate of face identifications, verifications and deletions.
-- Face analysis results carry one of the real model-configuration documents (model names,
-  versions, scoring parameters) in `analysisResult_metadata`, not `{}`.
-- `locations`: the 130 heaviest tenants own locations, 93% archived, counts per tenant follow the
-  real quantiles but are capped at 2,000 per tenant (the real maximum is over 100,000 for one
-  tenant), so the table has about 19,500 rows, not 140,000.
-
-Not modelled:
-- Single patients with huge event counts (one patient has over 297,000 audit events and 73,000
-  activity events in the real data); here no patient has more than a handful.
-- The face-biometric tenant spread: real face enrollments span ~28,000 tenants, here they use the
-  same ~1,400 as everything else.
-- Per-tenant retention settings and real created-by / read-by user populations (users are
-  synthetic ids). Face-biometric device info and liveness sentinels are as in the built-in mode.
-
-Things to expect from real-shaped data:
-- Few rows reach `entitlements_usage`: 99.4% of ID-proofing inquiries are `sandbox`.
-- `inactive_patients` is empty at the default 36-month retention, because the real data starts in
-  Feb 2024 and only tenants configured with a shorter retention have inactive patients.
-- With few entities per tenant, a small `--rows` run touches few tenants: the entity pool is
-  rows/10, so 20,000 rows reach about two dozen tenants; 1,000,000 rows (pool 100,000) reach about 290.
-- `local_check.py --profile` reports FAIL for branch checks the real shape rarely reaches
-  (a deletion before its enrollment, ReEnrollment at tiny volumes, prod ID-proofing inquiries).
-  Those checks assert the built-in shape, not a bug in the views.
-- `locations` rows are written so that one INSERT never carries more than 100 tenants, the
-  server's `max_partitions_per_insert_block` default (the table is partitioned by tenant).
-
+Loads the event-level CSV extracts of the Snowflake dev tables into the ClickHouse Bronze tables. Run every command
+below from inside this folder (`cd snowflake_load`); the tests run with `python3 -m unittest discover`. The HTTPS loader
+it drives lives in `../common/load_clickhouse.py`. Synthetic data generation is a separate feature: see
+`../synthetic/README.md`.
 
 ## Loading the Snowflake extracts into Bronze
 
 `convert_snowflake_extract.py` turns the event-level CSV extracts of the Snowflake dev tables into
-`<bronze_table>__<Variant>.csv.gz` files, the layout `load_clickhouse.py` loads (the header is the Bronze column
+`<bronze_table>__<Variant>.csv.gz` files, the layout `common/load_clickhouse.py` (shared with the synthetic-data feature) loads (the header is the Bronze column
 names; columns without a source are left out and take their defaults). `load_snowflake_extract.py` converts and
 loads them one table at a time and checks the counts.
 
@@ -131,6 +43,7 @@ With exactly these grants a `CSVWithNames` insert works and DROP and ALTER are d
 ### Commands
 
 ```
+cd snowflake_load
 export CH_HOST=<host>  CH_USER=ps_dev_loader
 export CH_PASSWORD_FILE=<path of a file holding the password>      # or CH_PASSWORD; never on a command line
 
@@ -150,8 +63,8 @@ rows the conversion wrote and stops at the first mismatch or error. A table that
 (a rerun would load each row twice) unless `--allow-nonempty`. `--yes` is required for any insert.
 The password comes from the environment only; the driver has no password option.
 
-To run the pieces by hand: `convert_snowflake_extract.py --input-dir <extracts> --output-dir <dir> --jobs 4` and
-`load_clickhouse.py --host $CH_HOST --user ps_dev_loader --database patient_secure --input-dir <dir> [--tables <table>]`
+To run the pieces by hand: `python3 convert_snowflake_extract.py --input-dir <extracts> --output-dir <dir> --jobs 4` and
+`python3 ../common/load_clickhouse.py --host $CH_HOST --user ps_dev_loader --database patient_secure --input-dir <dir> [--tables <table>]`
 (password from `CH_PASSWORD_FILE` or `CH_PASSWORD`; HTTPS on 8443).
 
 What is converted: the default tables only. `patient_audit_consent_saves` holds first names, last names and emails
@@ -171,7 +84,7 @@ already arrived a second time, so never rerun blindly.
    then the tables after it in one run: `--tables <failed table> <next table> ...` (finished tables are refused as non-empty).
 4. A conversion error (the file, row and column are named, the value is shown as a mask) loads nothing; fix or
    report it, nothing needs cleaning. A mismatch can also mean the work directory held a stale file; use an empty one.
-5. Loading with `load_clickhouse.py` directly: `--skip-inserts` applies to SQL files only, so for CSV the unit of
+5. Loading with `common/load_clickhouse.py` directly: `--skip-inserts` applies to SQL files only, so for CSV the unit of
    resume is a whole table.
 
 ### Expected row counts
@@ -184,7 +97,7 @@ rows per table gave 9,999 of 10,000 in `patient_audit_events_silver` and 1,924 o
 
 ### Running this with Claude Code
 
-A colleague can ask a Claude Code session in this directory to run the load.
+A colleague can ask a Claude Code session in this directory (`snowflake_load/`) to run the load.
 
 Environment contract: `CH_HOST`, `CH_USER=ps_dev_loader`, and `CH_PASSWORD_FILE` (preferred) or `CH_PASSWORD`, set in the
 shell that starts Claude Code. Use `ps_dev_loader`, not `default`; the default admin is only for creating
@@ -194,7 +107,7 @@ Prompt to give it:
 
 ```
 Load the Snowflake extracts in <extract dir> into patient_secure on $CH_HOST, following the section
-"Loading the Snowflake extracts into Bronze" of index.md in this directory. The connection is in CH_HOST, CH_USER and
+"Loading the Snowflake extracts into Bronze" of README.md in this directory. The connection is in CH_HOST, CH_USER and
 CH_PASSWORD_FILE (or CH_PASSWORD); use load_snowflake_extract.py. Run the --dry-run preflight first and tell me the
 result. Then convert, read the plan back to me (tables, file sizes, rows to load, rows already there) and wait for
 my explicit go before running anything with --yes. Load table by table and verify the counts. Report counts only.

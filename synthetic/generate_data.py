@@ -344,7 +344,7 @@ def _print_summary(summary, total_elapsed, output_dir):
     print(f"  {'TOTAL':<42}  {total_mb:>6.1f}M  {total_elapsed:>5.1f}s")
     print()
     print("Load into ClickHouse:")
-    print(f"  python load_clickhouse.py --host <host> --password <pw> --input-dir {output_dir}")
+    print(f"  python3 ../common/load_clickhouse.py --host <host> --password <pw> --input-dir {output_dir}")
 
 
 def main():
