@@ -26,16 +26,17 @@ Troubleshooting table for every message below.
 Flow overview
 -------------
 Plain run (no --overlap, --from or --until), in run_plain():
-    1. convert the extract (or read the reused report)     reads the CSVs, writes <work-dir>/*.csv.gz and
-                                                            conversion-report.json
-    2. preflight: connect, count the rows of every target table
+    1. preflight: connect, count the rows of every target table, then the schema check (the server's
+       columns against bronze_schema.json); the tables come from the mapping, or the reused report
+    2. convert the extract (or read the reused report)     reads the CSVs, writes <work-dir>/*.csv.gz and
+                                                            conversion-report.json; the rows are counted again
     3. print the plan; refuse a table that already holds rows
     4. --dry-run stops here; without --yes stop here too
     5. per table: fingerprint before, load, count check, fingerprint check
 
 Overlap run (--overlap, or --from/--until alone), in run_windowed():
     1. choose the tables                                    from the mapping, or from the reused report
-    2. preflight, then what the mode needs from ClickHouse  skip: the cut per table (earliest event now)
+    2. preflight and schema check, then what the mode needs   skip: the cut per table (earliest event now)
                                                             replace/window: rows inside the window now
     3. convert (or check a reused report against the window and the cuts)
     4. print the plan; refuse what would duplicate or delete without a replacement
@@ -44,10 +45,11 @@ Overlap run (--overlap, or --from/--until alone), in run_windowed():
     6. replace only: connect as the delete user and check its grants on every table
     7. per table: [replace: delete the window, check it is empty] load, count check, fingerprint check
 
-The order of 2 and 3 differs on purpose. Skip derives its cuts from ClickHouse and the converter needs
-them to decide which rows to write, so the preflight must come first. Replace needs nothing from
-ClickHouse to convert, and converts before anything is deleted so that the replacement rows exist (and
-the conversion has already passed or failed) before the first delete.
+Both runs check the server before converting, so a missing table, a missing grant or a schema that
+disagrees with bronze_schema.json is found before a long conversion. Skip must also survey first: it
+derives its cuts from ClickHouse and the converter needs them to decide which rows to write. Replace
+needs nothing more from ClickHouse to convert, and converts before anything is deleted so that the
+replacement rows exist (and the conversion has already passed or failed) before the first delete.
 
 Exit codes
 ----------
@@ -63,7 +65,7 @@ Exceptions and where each is raised
     DriverError                every refusal below, always with a message free of data values and secrets:
         environment            _read_password, _connection_settings, _delete_settings
         options                check_options, Window (a malformed or reversed window), run (missing --input-dir)
-        server answers         _query, preflight, table_fingerprint, earliest_event, check_delete_grants
+        server answers         _query, preflight, check_schema, table_fingerprint, earliest_event, check_delete_grants
         the conversion         convert_extract, _read_report, expected_fingerprints,
                                _refuse_files_the_conversion_did_not_write, check_report_window
         the plan               _narrow_to_requested_tables, _refuse_tables_that_already_hold_rows,
@@ -96,6 +98,7 @@ sys.path.insert(0, COMMON)
 import fingerprint  # noqa: E402
 import load_clickhouse  # noqa: E402
 import convert_snowflake_extract as converter  # noqa: E402
+import dump_bronze_schema  # noqa: E402
 from convert_snowflake_extract import mask  # noqa: E402
 
 
@@ -104,6 +107,7 @@ from convert_snowflake_extract import mask  # noqa: E402
 # ---------------------------------------------------------------------------
 
 DATABASE = "patient_secure"
+SCHEMA_FILE = os.path.join(HERE, "bronze_schema.json")
 DEFAULT_WORK_DIR = os.path.join(tempfile.gettempdir(), "snowflake-bronze-converted")
 DEFAULT_HTTPS_PORT = 8443
 DEFAULT_CONVERTER_JOBS = 2
@@ -120,6 +124,10 @@ EVENT_TABLES = ("patient_audit_events", "activity_events", "data_import_events",
                 "configuration_audit_events", "hl7_outbound_events")
 LOCATIONS = "locations"            # no event time: never part of a window, never deleted from
 IDV_TABLE = "idv_proofing_events_silver_mv"   # lives in another database; converted on request, never loaded here
+
+# How many offending columns the schema check lists per table, and how many unknown server columns it names.
+SCHEMA_MISMATCHES_SHOWN = 10
+SCHEMA_EXTRA_COLUMNS_SHOWN = 5
 
 # The trial a plain --dry-run converts when --limit-rows is not given.
 DRY_RUN_LIMIT_ROWS = 1000
@@ -274,6 +282,85 @@ def preflight(conn, tables) -> dict:
                                   f"INSERT, SELECT on it") from None
             raise DriverError(f"cannot read the row count of {DATABASE}.{table}: {_error_summary(text)}") from None
     return counts
+
+
+def _read_schema_file() -> dict:
+    """{table: [{"name", "type"}]} from bronze_schema.json, the file the converter writes against."""
+    try:
+        with open(SCHEMA_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError) as error:
+        raise DriverError(f"cannot read {SCHEMA_FILE}: {type(error).__name__}; restore it from the repository "
+                          "or regenerate it with dump_bronze_schema.py") from None
+
+
+def _server_columns(conn, table: str, user: str) -> list:
+    """[{"name", "type"}] of the table as the server reports them to this user. system.columns lists only
+    the columns of tables the user may access, so an empty answer for a table the preflight just counted
+    means the user lacks the privilege to see its columns; that is said, not left to look like a mismatch."""
+    try:
+        columns = dump_bronze_schema.parse_columns(
+            conn.query(dump_bronze_schema.columns_sql(DATABASE, table), DATABASE))
+    except RuntimeError as error:
+        if not _matches(str(error), CLICKHOUSE_ACCESS_DENIED):
+            raise DriverError(f"cannot read the columns of {DATABASE}.{table}: {_error_summary(str(error))}") from None
+        columns = []
+    if not columns:
+        raise DriverError(f"user {user} cannot read the columns of {DATABASE}.{table} from system.columns, which "
+                          f"shows a user only the tables it may access; ask an admin to grant SHOW COLUMNS "
+                          f"(or SELECT, which includes it) on {DATABASE}.{table}")
+    return columns
+
+
+def _schema_differences(table: str, file_columns: list, server_columns: list) -> tuple:
+    """(offending, unknown): offending is ["name: server <type>, file <type>"] for each column of the file that
+    the server lacks or holds with another type; unknown is the names of the server's columns the file lacks."""
+    server = {c["name"]: c["type"] for c in server_columns}
+    known = {c["name"] for c in file_columns}
+    offending = [f"{c['name']}: server {server.get(c['name'], 'missing')}, file {c['type']}"
+                 for c in file_columns if server.get(c["name"]) != c["type"]]
+    return offending, [c["name"] for c in server_columns if c["name"] not in known]
+
+
+def _schema_mismatch_message(problems: dict) -> str:
+    """The refusal for {table: [offending column text]}: names, types and counts only, never a value."""
+    parts = []
+    for table, offending in problems.items():
+        shown = "; ".join(offending[:SCHEMA_MISMATCHES_SHOWN])
+        more = len(offending) - SCHEMA_MISMATCHES_SHOWN
+        parts.append(f"{DATABASE}.{table} ({len(offending)} column(s)): {shown}"
+                     + (f"; and {more} more" if more > 0 else ""))
+    return ("the server's tables do not match bronze_schema.json, which the conversion writes against, so "
+            "the load would fail on its first insert. " + " | ".join(parts) + ". An admin must apply the "
+            "migrations of this repository's checkout to the host. If this checkout is older than the host, "
+            "regenerate the schema with dump_bronze_schema.py from the host's migrations and convert again. "
+            "Nothing was converted or loaded.")
+
+
+def check_schema(conn, tables) -> None:
+    """Compare the columns the server reports for every target table (read as the loader user) with
+    bronze_schema.json, before anything is converted or inserted. A column the file has that the server lacks
+    or types differently is a DriverError naming the table and columns; a column only the server has is a
+    warning, because the converter does not write it. Runs after preflight, which proved each table exists and
+    is readable."""
+    schema = _read_schema_file()
+    user = _query(conn, "SELECT currentUser()")
+    problems = {}
+    for table in tables:
+        if table not in schema:
+            raise DriverError(f"bronze_schema.json has no entry for {DATABASE}.{table}; regenerate it with "
+                              "dump_bronze_schema.py")
+        offending, unknown = _schema_differences(table, schema[table], _server_columns(conn, table, user))
+        if offending:
+            problems[table] = offending
+        if unknown:
+            names = ", ".join(unknown[:SCHEMA_EXTRA_COLUMNS_SHOWN])
+            print(f"WARNING: {DATABASE}.{table} has {len(unknown)} column(s) bronze_schema.json does not know "
+                  f"({names}{', ...' if len(unknown) > SCHEMA_EXTRA_COLUMNS_SHOWN else ''}); the host is newer "
+                  "than this checkout. The conversion does not write them.", file=sys.stderr)
+    if problems:
+        raise DriverError(_schema_mismatch_message(problems))
+    print(f"schema check: {len(tables)} tables match bronze_schema.json")
 
 
 def table_fingerprint(conn, table: str) -> "fingerprint.Fingerprint":
@@ -910,6 +997,7 @@ def _survey_server(conn, overlap: Optional[str], window: Window, tables: list, e
     counts the rows already inside the window."""
     print("\npreflight (no inserts)")
     state = ServerState(rows_now=preflight(conn, tables))
+    check_schema(conn, tables)
     if overlap == OVERLAP_SKIP:
         for table in events:
             earliest = earliest_event(conn, table)
@@ -1095,17 +1183,25 @@ def _refuse_nonempty_tables(args, tables: list, rows_now: dict) -> None:
 
 
 def run_plain(args, settings: dict, conn) -> Optional[tuple]:
-    """Convert, preflight, print the plan, then load table by table. Returns (results, work_dir), or None for
-    a dry run."""
+    """Preflight and check the schema, convert, print the plan, then load table by table. The preflight comes
+    first so a wrong login or a host whose tables differ from bronze_schema.json fails before a long
+    conversion; the rows are counted again after the conversion. Returns (results, work_dir), or None for a
+    dry run."""
     with tempfile.TemporaryDirectory(prefix="snowflake-dry-run-") as trial_dir:
         work_dir = trial_dir if args.dry_run else args.work_dir
+        # The server is checked before the conversion, which can take hours: a missing table, a missing grant
+        # or a schema that disagrees with bronze_schema.json must not be found only afterwards.
+        planned, _ = _choose_tables(args, args.reuse_converted and not args.dry_run, work_dir)
+        print("\npreflight (no inserts)")
+        preflight(conn, planned)
+        check_schema(conn, planned)
         report = _plain_report(args, work_dir)
         expected, expected_fp = read_conversion(report, work_dir)
         tables = ordered(_narrow_to_requested_tables(args.tables, expected))
         expected = {t: expected[t] for t in tables}
 
-        print("\npreflight (no inserts)")
-        rows_now = preflight(conn, tables)
+        # Counted again: the conversion may have taken long enough for the tables to change.
+        rows_now = {t: _count_rows(conn, t) for t in tables}
         print_plan([entry for entry in report if entry["table"] in expected], expected, rows_now)
         _refuse_nonempty_tables(args, tables, rows_now)
 
