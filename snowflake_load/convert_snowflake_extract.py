@@ -30,6 +30,8 @@ import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor
 
+import fingerprint
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The folder is one level inside the repository; output anywhere under the root is refused, not just here.
 REPO_ROOT = os.path.dirname(HERE)
@@ -407,6 +409,7 @@ class FileReport:
         self.never_populated = []     # columns with a source that were empty in every row written
         self.unused_sources = []
         self.defaulted_tuple_elements = {}   # column -> count of tuple elements the JSON left out
+        self.fingerprint = None       # fingerprint.Fingerprint.as_dict() of the rows written (None for the IDV table)
 
     def as_dict(self):
         return dict(self.__dict__)
@@ -439,8 +442,11 @@ def _column_failure(plan, row, jsons, notes, header, source_name, row_number) ->
     return ConversionError(f"{source_name} row {row_number}: conversion failed")
 
 
-def convert_rows(plan, header, rows, source_name, report, limit, row_filter, expected_action, decode_columns):
-    """Yield the converted rows (lists of cells). Counts rows into `report`."""
+def convert_rows(plan, header, rows, source_name, report, limit, row_filter, expected_action, decode_columns,
+                 tally=None, tally_columns=()):
+    """Yield the converted rows (lists of cells). Counts rows into `report`. For every row written, adds
+    the raw strings of `tally_columns` (source column names) to the Fingerprint `tally`, read before any
+    conversion; dropped rows are not counted."""
     width = len(header)
     notes = report.defaulted_tuple_elements
     populated = [0] * len(plan.columns)
@@ -449,6 +455,7 @@ def convert_rows(plan, header, rows, source_name, report, limit, row_filter, exp
     action_index = header.index("ACTION_TYPE") if expected_action else None
     decode_indexes = [header.index(c) for c in decode_columns if c in header]
     columns = plan.columns
+    tally_indexes = [header.index(c) for c in tally_columns]
     for row in rows:
         report.rows_read += 1
         if len(row) != width:
@@ -459,6 +466,7 @@ def convert_rows(plan, header, rows, source_name, report, limit, row_filter, exp
         if action_index is not None and row[action_index] != expected_action:
             raise ConversionError(f"{source_name} row {report.rows_read}: ACTION_TYPE has shape "
                                   f"{mask(row[action_index])}, expected the variant's {expected_action!r}")
+        raw = [row[i] for i in tally_indexes]
         try:
             for i in decode_indexes:
                 if row[i]:
@@ -483,6 +491,12 @@ def convert_rows(plan, header, rows, source_name, report, limit, row_filter, exp
         for i, cell in enumerate(cells):
             if cell not in (NULL, "", "[]", "{}"):
                 populated[i] += 1
+        if tally is not None:
+            try:
+                (tally.add_event if tally.kind == fingerprint.EVENT_KIND else tally.add_location)(*raw)
+            except ValueError:
+                raise ConversionError(f"{source_name} row {report.rows_read}: the fingerprint cannot read the "
+                                      f"event time, value shape {mask(raw[-1])}") from None
         report.rows_written += 1
         yield cells
         if limit is not None and report.rows_written >= limit:
@@ -568,15 +582,23 @@ def convert_file(task: dict) -> dict:
                 decode = entry.get("json_string_columns", [])
                 names = [c[0] for c in plan.columns]
                 report.no_source, report.unused_sources = plan.no_source, plan.unused_sources
+                by_target = {t: s for s, t in mapping["metadata_sources"].items()}
+                tally = fingerprint.Fingerprint(fingerprint.EVENT_KIND)
                 rows = convert_rows(plan, header, reader, source_name, report, task["limit"], row_filter,
-                                    expected_action, decode)
+                                    expected_action, decode, tally,
+                                    [by_target[c] for c in ("metadata_eventId", "metadata_tenantId",
+                                                            "metadata_occurredAt")])
             elif task["kind"] == "locations":
                 plan = build_locations_plan(mapping["locations"], schema, header)
                 names = [c[0] for c in plan.columns]
                 report.unused_sources = plan.unused_sources
-                rows = convert_rows(plan, header, reader, source_name, report, task["limit"], None, None, [])
+                sources = mapping["locations"]["column_sources"]
+                tally = fingerprint.Fingerprint(fingerprint.LOCATIONS_KIND)
+                rows = convert_rows(plan, header, reader, source_name, report, task["limit"], None, None, [],
+                                    tally, [sources["tenant_id"], sources["id"]])
             else:
                 names = [c["name"] for c in schema[mapping["idv"]["table"]]]
+                tally = None     # the IDV table is not loaded by the driver
                 rows = convert_idv_rows(header, reader, source_name, schema, mapping["idv"], report, task["limit"])
             writer = csv.writer(out, quoting=csv.QUOTE_MINIMAL)
             writer.writerow(names)
@@ -585,6 +607,7 @@ def convert_file(task: dict) -> dict:
                 if report.rows_read % 1_000_000 == 0:
                     print(f"  {source_name}: {report.rows_read:,} rows read", file=sys.stderr, flush=True)
         os.replace(temp, final)
+        report.fingerprint = tally.as_dict() if tally is not None else None
     except BaseException as e:
         try:
             os.unlink(temp)
