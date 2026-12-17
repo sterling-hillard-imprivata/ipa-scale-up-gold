@@ -23,7 +23,7 @@ import fingerprint
 import load_snowflake_extract as driver
 import local_clickhouse
 from test_convert_snowflake_extract import (
-    exclude_unfixtured_args, fake_id, write_fixture_extracts,
+    exclude_unfixtured_args, fake_id, foreign_row, write_creations_with_foreign_rows, write_fixture_extracts,
 )
 from test_fingerprint import TENANTS, TIMES, write_varied_activity
 
@@ -283,6 +283,49 @@ class TestDriver(unittest.TestCase):
         self.assertIn("converted files that this conversion did not write", message)
         self.assertEqual(self.counts(), {})
 
+
+    # ---- rows of another variant -------------------------------------------------------------------------
+
+    SKIPPED_LINE = ("patient_audit_events__PatientCreation.csv.gz: 2 rows skipped: "
+                    "ConfigurationSnapshot/ConfigurationAudit=2")
+
+    def write_creations_with_foreign_rows(self):
+        write_creations_with_foreign_rows(self.input_dir, 400, [foreign_row(900), foreign_row(901)])
+
+    def test_skipped_rows_are_shown_under_the_plan_and_only_the_written_rows_load(self):
+        """The plan names the skipped rows, the counts and the fingerprint exclude them, and none reaches ClickHouse."""
+        self.write_creations_with_foreign_rows()
+        message, out, err = self.run_driver("--yes")
+        self.assertIsNone(message, out)
+        plan = out[out.index("rows to load"):out.index("== locations")]
+        self.assertIn("WARNING: rows skipped because their ACTION_TYPE is not the variant", plan)
+        self.assertIn(self.SKIPPED_LINE, plan)
+        self.assertEqual(self.count("patient_audit_events"), 400)
+        self.assertEqual(int(self.ch.query("SELECT count() FROM patient_secure.patient_audit_events WHERE "
+                                           f"metadata_eventId IN ('{fake_id(900)}', '{fake_id(901)}')").strip()), 0)
+        self.assertIn("patient_audit_events: fingerprint matches the source files", out)
+        self.assertIn(self.SKIPPED_LINE, self.child_output.text)         # the converter printed it as well
+        self.assert_nothing_leaked(out, err)
+
+    def test_reuse_converted_shows_the_same_warning_from_the_report(self):
+        self.write_creations_with_foreign_rows()
+        self.convert_into_work_dir()
+        message, out, err = self.reuse()
+        self.assertIsNone(message, out)
+        self.assertIn(self.SKIPPED_LINE, out)
+        self.assertEqual(self.count("patient_audit_events"), 400)
+
+    def test_a_report_from_before_the_skip_counter_is_read_without_a_warning(self):
+        self.convert_into_work_dir()
+        path = os.path.join(self.work_dir, "conversion-report.json")
+        report = read_json(path)
+        for entry in report:
+            entry.pop("rows_other_variant", None)
+            entry.pop("other_variant_breakdown", None)
+        write_json(path, report)
+        message, out, _ = self.reuse()
+        self.assertIsNone(message, out)
+        self.assertNotIn("rows skipped", out)
 
     # ---- fingerprint -------------------------------------------------------------------------------------
 

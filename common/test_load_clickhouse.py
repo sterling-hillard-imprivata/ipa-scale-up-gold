@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 
 import load_clickhouse
 
@@ -90,6 +91,34 @@ class TestLoaderRequests(unittest.TestCase):
             per_request.append({line.split(",")[0] for line in lines})
         self.assertTrue(all(len(tenants) <= 100 for tenants in per_request), [len(t) for t in per_request])
         self.assertEqual(sum(len(t) for t in per_request), 250)   # no tenant split across two requests
+
+    def test_csv_inserts_send_the_setting_that_keeps_surrounding_spaces_and_sql_inserts_do_not(self):
+        class Paths(http.server.BaseHTTPRequestHandler):
+            seen = []
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                type(self).seen.append(urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query))
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        Paths.seen = []
+        conn = load_clickhouse.Connection("127.0.0.1", self.serve(Paths), "u", "p", False, timeout=5)
+        csv_file = tempfile.NamedTemporaryFile(suffix=".csv.gz", delete=False)
+        self.addCleanup(os.unlink, csv_file.name)
+        csv_file.close()
+        with gzip.open(csv_file.name, "wt", encoding="utf-8", newline="") as f:
+            csv.writer(f).writerows([["tenant_id", "id"], ["t", " padded "]])
+        load_clickhouse._load_csv_file(csv_file.name, "locations", 50_000, conn, "d", False)
+        self.assertEqual(Paths.seen[0]["input_format_csv_trim_whitespaces"], ["0"])
+        self.assertIn("FORMAT CSVWithNames", Paths.seen[0]["query"][0])
+        Paths.seen = []
+        load_clickhouse.load_file(self.sql_file([_insert(1, "a")]), 1, conn, "d", False)
+        self.assertNotIn("input_format_csv_trim_whitespaces", Paths.seen[0])
 
     def test_a_server_that_never_answers_ends_in_an_error_not_a_hang(self):
         listener = socket.socket()

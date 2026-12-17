@@ -550,13 +550,17 @@ def check_report_window(report: list, window: Window, overlap: Optional[str], cu
 # ---------------------------------------------------------------------------
 
 def print_plan(report: list, expected: dict, rows_now: dict) -> None:
-    """One line per table: converted files, their size, rows to load, rows the table holds now."""
+    """One line per table: converted files, their size, rows to load, rows the table holds now; then, if any
+    file skipped rows of another variant, the same WARNING the converter printed (so a reused conversion
+    shows it too)."""
     print(f"\n{'table':<30} {'files':>5} {'size MB':>9} {'rows to load':>14} {'rows now':>12}")
     for table in ordered(expected):
         files = [entry for entry in report if entry["table"] == table]
         size_mb = sum(os.path.getsize(f["path"]) for f in files if os.path.exists(f["path"])) / BYTES_PER_MB
         print(f"{table:<30} {len(files):>5} {size_mb:>9.1f} {expected[table]:>14,} {rows_now[table]:>12,}")
     print(f"{'TOTAL':<30} {'':>5} {'':>9} {sum(expected.values()):>14,}")
+    for line in converter.other_variant_warning_lines(report):
+        print(line)
 
 
 def _rows_by_table(report: list, key: str) -> dict:

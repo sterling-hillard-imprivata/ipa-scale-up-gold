@@ -641,6 +641,151 @@ class TestReporting(Workspace):
         self.assertEqual(serial, parallel)
 
 
+# ---- rows of another variant -------------------------------------------------------------------------
+
+CREATION_ONLY_EXCLUDES = [e["source"] for e in MAPPING["entries"] if e["source"] != "patient_audit_creations"]
+FOREIGN_ACTION, FOREIGN_EVENT = "ConfigurationSnapshot", "ConfigurationAudit"
+
+
+def creation_row(n, **overrides):
+    return {**meta("PatientCreation", "PatientAudit", n), "PATIENT_ID": fake_id(5000 + n), "CREATED_BY": "c",
+            "DATE_OF_BIRTH": "1990-01-02", "CREATED_TIMESTAMP": "2025-03-04T05:06:07", "IDENTIFIERS": "[]",
+            **overrides}
+
+
+def foreign_row(n, action=FOREIGN_ACTION, event=FOREIGN_EVENT, **overrides):
+    return {**meta(action, event, n), "PATIENT_ID": fake_id(5000 + n), "CREATED_BY": "c", "IDENTIFIERS": "[]",
+            **overrides}
+
+
+def write_creations_with_foreign_rows(directory, valid=150, foreign=(), extra_valid=()):
+    """`valid` creation rows (ids 1..valid), then the foreign rows (a list of dicts), then extra valid rows."""
+    rows = [creation_row(n) for n in range(1, valid + 1)] + list(foreign) + list(extra_valid)
+    write_csv(directory, "patient_audit_creations", CREATION_HEADER, rows)
+
+
+class TestOtherVariantRows(Workspace):
+    """A row whose ACTION_TYPE is another variant than its file's is skipped, counted and reported, never written."""
+
+    def convert(self, foreign, *args, valid=400, extra_valid=()):
+        write_creations_with_foreign_rows(self.input_dir, valid, foreign, extra_valid)
+        return self.run_main("--exclude", *CREATION_ONLY_EXCLUDES, "locations", *args)
+
+    def report(self):
+        with open(self.out("conversion-report.json"), encoding="utf-8") as f:
+            return {os.path.basename(r["path"]): r for r in json.load(f)}["patient_audit_events__PatientCreation.csv.gz"]
+
+    def test_foreign_rows_are_skipped_counted_with_labels_and_not_written(self):
+        foreign = [foreign_row(900), foreign_row(901), foreign_row(902, event="OtherEvent")]
+        out, _ = self.convert(foreign)
+        report = self.report()
+        self.assertEqual((report["rows_read"], report["rows_written"], report["rows_other_variant"]), (403, 400, 3))
+        self.assertEqual(report["other_variant_breakdown"],
+                         {"ConfigurationSnapshot/ConfigurationAudit": 2, "ConfigurationSnapshot/OtherEvent": 1})
+        _, rows = read_output(self.out("patient_audit_events__PatientCreation.csv.gz"))
+        self.assertEqual(len(rows), 400)
+        written_ids = {row["metadata_eventId"] for row in rows}
+        self.assertTrue(written_ids.isdisjoint({fake_id(900), fake_id(901), fake_id(902)}))
+        self.assertTrue(all(row["metadata_actionType"] == "PatientCreation" for row in rows))
+
+    def test_the_summary_and_the_warning_name_the_file_the_count_and_the_labels(self):
+        out, _ = self.convert([foreign_row(900), foreign_row(901), foreign_row(902, event="OtherEvent")])
+        self.assertIn("skipped", out.splitlines()[1])                     # a column of the counts table
+        self.assertIn("WARNING: rows skipped because their ACTION_TYPE is not the variant of the file", out)
+        self.assertIn("patient_audit_events__PatientCreation.csv.gz: 3 rows skipped: "
+                      "ConfigurationSnapshot/ConfigurationAudit=2 ConfigurationSnapshot/OtherEvent=1", out)
+        self.assertLess(out.index("written"), out.index("WARNING"))       # after the table
+        for value in (fake_id(900), "tenant-alpha"):
+            self.assertNotIn(value, out)
+
+    def test_nothing_is_said_when_no_row_is_skipped(self):
+        out, _ = self.convert([])
+        self.assertNotIn("WARNING", out)
+        self.assertNotIn("skipped", out)
+        self.assertEqual(self.report()["rows_other_variant"], 0)
+
+    def test_the_report_stays_a_list_and_old_keys_are_unchanged(self):
+        self.convert([foreign_row(900)])
+        with open(self.out("conversion-report.json"), encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertIsInstance(data, list)
+        for key in ("path", "table", "variant", "rows_read", "rows_filtered", "rows_written",
+                    "rows_outside_window", "fingerprint"):
+            self.assertIn(key, data[0])
+
+    def test_fingerprint_and_written_count_are_those_of_the_file_without_the_foreign_rows(self):
+        self.convert([foreign_row(900), foreign_row(901)])
+        with_foreign = self.report()
+        self.output_dir = os.path.join(self._tmp.name, "out-clean")
+        self.convert([])
+        clean = self.report()
+        self.assertEqual(with_foreign["fingerprint"], clean["fingerprint"])
+        self.assertEqual(with_foreign["rows_written"], clean["rows_written"])
+
+    def test_expected_counts_of_the_driver_exclude_them(self):
+        import load_snowflake_extract as driver
+        self.convert([foreign_row(900), foreign_row(901)])
+        with open(self.out("conversion-report.json"), encoding="utf-8") as f:
+            report = json.load(f)
+        self.assertEqual(driver.expected_rows(report), {"patient_audit_events": 400})
+
+    def test_an_empty_action_type_is_still_an_error_among_foreign_rows(self):
+        with self.assertRaises(SystemExit) as caught:
+            self.convert([foreign_row(900), foreign_row(901, ACTION_TYPE="")])
+        self.assertIn("ACTION_TYPE is empty", str(caught.exception.code))
+        self.assertFalse(os.path.exists(self.out("patient_audit_events__PatientCreation.csv.gz")))
+
+    def test_the_guard_fails_above_one_percent_with_counts_labels_and_no_file(self):
+        foreign = [foreign_row(900 + i) for i in range(2)]           # 2 of 100 = 2%
+        write_creations_with_foreign_rows(self.input_dir, 98, foreign)
+        message = self.run_main_expecting_exit("--exclude", *CREATION_ONLY_EXCLUDES, "locations")
+        self.assertIn("2 of 100 rows have an ACTION_TYPE other than 'PatientCreation'", message)
+        self.assertIn("ConfigurationSnapshot/ConfigurationAudit=2", message)
+        self.assertIn("more than the 1% allowed", message)
+        self.assertIn("check the Snowflake table before converting", message)
+        self.assertNotIn(fake_id(900), message)
+        self.assertEqual(os.listdir(self.output_dir), [])             # no final file and no temporary one
+
+    def test_exactly_one_percent_passes(self):
+        out, _ = self.convert([foreign_row(900)], valid=99)           # 1 of 100
+        self.assertEqual(self.report()["rows_other_variant"], 1)
+
+    def test_a_foreign_row_is_counted_as_other_variant_not_as_filtered_or_outside_the_window(self):
+        # one row each of the four fates; the foreign row is both outside the window and would fail the rule
+        write_csv(self.input_dir, "configuration_audit", CONFIG_HEADER, [
+            *[{**meta("ConfigurationSnapshot", "Configuration", 100 + n), "NAME": "other-settings",
+               "VALUE": json.dumps("{}"), "TRIGGERED_TIMESTAMP": "2025-03-04T05:06:07"} for n in range(150)],
+            {**meta("ConfigurationSnapshot", "Configuration", 1), "NAME": "custom-settings",
+             "VALUE": json.dumps("{}"), "TRIGGERED_TIMESTAMP": "2025-03-04T05:06:07"},
+            {**meta("ConfigurationSnapshot", "Configuration", 2, OCCURRED_AT="2020-01-01T00:00:00"),
+             "NAME": "custom-settings", "VALUE": json.dumps("{}"), "TRIGGERED_TIMESTAMP": "2020-01-01T00:00:00"},
+            {**meta("PatientUpdate", "PatientAudit", 3, OCCURRED_AT="2020-01-01T00:00:00"),
+             "NAME": "other-settings", "VALUE": json.dumps("{}")},
+        ])
+        exclude = [e["source"] for e in MAPPING["entries"] if e["source"] != "configuration_audit"]
+        self.run_main("--exclude", *exclude, "locations", "--from", "2025-03-04 00:00:00",
+                      "--until", "2025-03-05 00:00:00")
+        with open(self.out("conversion-report.json"), encoding="utf-8") as f:
+            report = json.load(f)[0]
+        self.assertEqual((report["rows_read"], report["rows_written"], report["rows_filtered"],
+                          report["rows_outside_window"], report["rows_other_variant"]), (153, 1, 150, 1, 1))
+        self.assertEqual(report["other_variant_breakdown"], {"PatientUpdate/PatientAudit": 1})
+
+    def test_an_outside_window_row_of_the_right_variant_is_still_counted_as_outside(self):
+        self.convert([foreign_row(900, OCCURRED_AT="2020-01-01T00:00:00")], "--from", "2025-03-04 00:00:00",
+                     extra_valid=[creation_row(800, OCCURRED_AT="2020-01-01T00:00:00")])
+        report = self.report()
+        self.assertEqual((report["rows_written"], report["rows_outside_window"], report["rows_other_variant"]),
+                         (400, 1, 1))
+
+    def test_many_distinct_labels_are_pooled_in_the_report(self):
+        foreign = [foreign_row(900 + i, event=f"Event{i}") for i in range(conv.MAX_OTHER_VARIANT_LABELS + 5)]
+        self.convert(foreign, valid=5000)
+        breakdown = self.report()["other_variant_breakdown"]
+        self.assertEqual(len(breakdown), conv.MAX_OTHER_VARIANT_LABELS + 1)
+        self.assertEqual(breakdown[conv.OTHER_LABELS], 5)
+
+
 class TestSelection(Workspace):
     def sources(self, **kwargs):
         chosen = conv.select_tasks(MAPPING, kwargs.get("include", []), kwargs.get("exclude", []), kwargs.get("idv", False))
@@ -775,10 +920,14 @@ class TestFailures(Workspace):
         self.assertIn("3 fields, header has 21", message)
         self.assert_nothing_left()
 
-    def test_a_row_of_another_action_type_is_an_error(self):
+    def test_a_row_of_another_action_type_in_a_tiny_file_fails_the_share_guard(self):
         message = self.convert_creation(lambda rows: rows[1].update(ACTION_TYPE="SomethingElse"))
-        self.assertIn("ACTION_TYPE has shape", message)
-        self.assertNotIn("SomethingElse", message)
+        self.assertIn("1 of 2 rows have an ACTION_TYPE other than 'PatientCreation'", message)
+        self.assert_nothing_left()
+
+    def test_a_row_with_an_empty_action_type_is_an_error(self):
+        message = self.convert_creation(lambda rows: rows[1].update(ACTION_TYPE=""))
+        self.assertIn("patient_audit_creations row 2: ACTION_TYPE is empty", message)
         self.assert_nothing_left()
 
     def test_a_file_that_is_not_utf8(self):
@@ -922,6 +1071,58 @@ class TestRoundTrip(Workspace):
         self.assertEqual(rows[0][:5], ["tenant-alpha", "0", "true", "2024-01-02 03:04:05.123456789", "0"])
         self.assertIn("floor", rows[0][5])
         self.assertEqual(rows[1][:5], ["tenant-beta", "1", "false", "2024-01-02 03:04:05.000000000", "1"])
+
+    # ---- rows of another variant ------------------------------------------------------------------------
+
+    def test_foreign_rows_never_reach_the_table_and_the_written_rows_all_load(self):
+        write_creations_with_foreign_rows(self.input_dir, 400, [foreign_row(900), foreign_row(901)])
+        self.run_main("--exclude", *CREATION_ONLY_EXCLUDES, "locations")
+        self.ch.query("TRUNCATE TABLE patient_secure.patient_audit_events")
+        self.load()
+        self.assertEqual(self.q("SELECT count(), countIf(metadata_actionType != 'PatientCreation'), "
+                                f"countIf(metadata_eventId IN ('{fake_id(900)}', '{fake_id(901)}')) "
+                                "FROM patient_secure.patient_audit_events"), [["400", "0", "0"]])
+
+    # ---- whitespace around values ----------------------------------------------------------------------
+
+    SPACED_VALUES = [" lead", "trail ", " both ", "   ", "\tx\t", "in  ner", ' quoted, "x" ', "plain"]
+
+    def test_leading_and_trailing_whitespace_survives_the_load_in_string_and_nullable_columns(self):
+        rows = [creation_row(n, SERVICE_NAME=value, RACE=value) for n, value in enumerate(self.SPACED_VALUES, 1)]
+        rows.append(creation_row(len(rows) + 1, SERVICE_NAME="", RACE=""))
+        write_csv(self.input_dir, "patient_audit_creations", CREATION_HEADER, rows)
+        self.run_main("--exclude", *CREATION_ONLY_EXCLUDES, "locations")
+        self.ch.query("TRUNCATE TABLE patient_secure.patient_audit_events")
+        self.load()
+        got = self.q("SELECT hex(metadata_serviceName), if(patientCreated_race IS NULL, 'NULL', hex(patientCreated_race)), "
+                     "length(metadata_serviceName), patientCreated_createdTimestamp, length(patientCreated_identifiers) "
+                     "FROM patient_secure.patient_audit_events ORDER BY metadata_eventId")
+        self.assertEqual(len(got), len(self.SPACED_VALUES) + 1)
+        for value, row in zip(self.SPACED_VALUES, got):
+            self.assertEqual(row[0], value.encode().hex().upper(), repr(value))
+            self.assertEqual(row[1], value.encode().hex().upper(), repr(value))
+            self.assertEqual(int(row[2]), len(value.encode()))
+        self.assertEqual(got[-1][:3], ["", "NULL", "0"])           # an empty cell: '' for String, NULL for Nullable
+        self.assertEqual({row[3] for row in got}, {str(OCCURRED_MS - 123)})      # numbers are unaffected
+        self.assertEqual({row[4] for row in got}, {"0"})                          # so are arrays
+
+    def test_a_detail_value_with_surrounding_spaces_keeps_them_through_converter_and_loader(self):
+        header = META_HEADER + ["FHIR_RESOURCE_ID", "PATIENT_ID", "IDENTIFIERS", "RESULT", "DETAIL", "IMPORT_JOB_ID",
+                                "CREATED_TIMESTAMP"]
+        detail = "  fabricated detail text  "
+        write_csv(self.input_dir, "data_import_processing_result", header, [
+            {**meta("DataImportProcessingResult", "DataImport", 1), "RESULT": "Failed", "DETAIL": detail,
+             "IDENTIFIERS": "[]", "CREATED_TIMESTAMP": "2025-03-04T05:06:07"},
+            {**meta("DataImportProcessingResult", "DataImport", 2), "RESULT": "Failed", "IDENTIFIERS": "[]",
+             "CREATED_TIMESTAMP": "2025-03-04T05:06:07"}])
+        exclude = [e["source"] for e in MAPPING["entries"] if e["source"] != "data_import_processing_result"]
+        self.run_main("--exclude", *exclude, "locations")
+        self.ch.query("TRUNCATE TABLE patient_secure.data_import_events")
+        self.load()
+        got = self.q("SELECT if(dataImportProcessingResult_detail IS NULL, 'NULL', "
+                     "concat('[', dataImportProcessingResult_detail, ']')) FROM patient_secure.data_import_events "
+                     "ORDER BY metadata_eventId")
+        self.assertEqual(got, [["[" + detail + "]"], ["NULL"]])
 
 
 if __name__ == "__main__":

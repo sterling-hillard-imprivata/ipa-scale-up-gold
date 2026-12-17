@@ -15,6 +15,8 @@ tables. See `snowflake_load/README.md`, which also covers the loader user, failu
 **Shared loader (`common/`).** `common/load_clickhouse.py` is the HTTPS CSV/SQL loader both features use, with its own
 tests. `snowflake_load/load_snowflake_extract.py` imports and runs it; from `synthetic/` it is run as
 `python3 ../common/load_clickhouse.py ...`.
+CSV inserts send `input_format_csv_trim_whitespaces=0`, so a value keeps its leading and trailing spaces (ClickHouse
+trims an unquoted field by default).
 
 Scripts are plain scripts, not packages: `cd` into a folder and run them from there, for example
 `cd synthetic && python3 generate_data.py --rows 2000 --output-dir /tmp/out` or
