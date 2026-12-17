@@ -13,6 +13,7 @@ import gzip
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 import zlib
@@ -33,6 +34,61 @@ TABLES = ["patient_audit_events", "activity_events", "data_import_events", "face
 # Tables the fixtures fill (data_import_events is excluded from them) and their row counts.
 EXPECTED = {"locations": 2, "patient_audit_events": 2, "activity_events": 4, "face_biometric_events": 2,
             "configuration_audit_events": 1, "hl7_outbound_events": 1}
+
+
+def read_json(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def write_json(path, data):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+
+
+class ChildOutput:
+    """What the programs a driver run started (the converter) wrote to the terminal."""
+    text = ""
+
+
+@contextlib.contextmanager
+def silenced_child_programs():
+    """Send file descriptors 1 and 2 to a temporary file for the block, and yield a ChildOutput that holds
+    their text afterwards. The converter runs as a child process of the driver and writes straight to the
+    terminal, which contextlib.redirect_stdout cannot reach. If the block raises something other than
+    SystemExit (a bug in the driver), the text is written back to the real stderr so a failure is not hidden."""
+    child_output = ChildOutput()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved_stdout, saved_stderr = os.dup(1), os.dup(2)
+    with tempfile.TemporaryFile() as sink:
+        os.dup2(sink.fileno(), 1)
+        os.dup2(sink.fileno(), 2)
+        try:
+            yield child_output
+        except SystemExit:
+            raise
+        except BaseException:
+            _restore_descriptors(saved_stdout, saved_stderr)
+            sink.seek(0)
+            sys.stderr.write(sink.read().decode("utf-8", errors="replace"))
+            raise
+        finally:
+            _restore_descriptors(saved_stdout, saved_stderr)
+            sink.seek(0)
+            child_output.text = sink.read().decode("utf-8", errors="replace")
+
+
+def _restore_descriptors(saved_stdout: int, saved_stderr: int) -> None:
+    os.dup2(saved_stdout, 1)
+    os.dup2(saved_stderr, 2)
+
+
+def show_child_output_when_the_conversion_failed(message, child_output):
+    """The driver says 'see its message above' when the converter fails; the test never saw that message, so
+    write it to stderr. Other errors in these tests are expected refusals and stay quiet."""
+    if message and "the conversion failed" in message:
+        sys.stderr.write(child_output.text)
 
 
 @unittest.skipUnless(local_clickhouse.container_runtime_available(),
@@ -66,6 +122,7 @@ class TestDriver(unittest.TestCase):
         os.makedirs(self.input_dir)
         write_fixture_extracts(self.input_dir)
         self.env = {"CH_HOST": "127.0.0.1", "CH_USER": USER, "CH_PASSWORD": PASSWORD}
+        self.child_output = ChildOutput()
 
     def count(self, table):
         return int(self.ch.query(f"SELECT count() FROM patient_secure.{table}").strip())
@@ -74,19 +131,23 @@ class TestDriver(unittest.TestCase):
         return {t: self.count(t) for t in TABLES if self.count(t)}
 
     def run_driver(self, *args, env=None, input_dir=True):
-        """Returns (exit message or None, stdout, stderr)."""
+        """Run the driver against the local server. Returns (exit message or None, stdout, stderr) of the driver
+        itself; what the converter child process printed is kept in self.child_output."""
         argv = [*(["--input-dir", self.input_dir] if input_dir else []), "--work-dir", self.work_dir,
                 "--port", str(self.ch.port), "--no-secure", *exclude_unfixtured_args(), *args]
         out, err = io.StringIO(), io.StringIO()
         message = None
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        with silenced_child_programs() as self.child_output, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 driver.main(argv, self.env if env is None else env)
-            except SystemExit as e:
-                message = str(e.code)
+            except SystemExit as error:
+                message = str(error.code)
+        show_child_output_when_the_conversion_failed(message, self.child_output)
         return message, out.getvalue(), err.getvalue()
 
     def test_dry_run_does_the_preflight_and_a_trial_and_sends_nothing(self):
+        """The dry run is the safe first command, so it must prove it sends nothing."""
         message, out, _ = self.run_driver("--dry-run")
         self.assertIsNone(message, out)
         self.assertIn(f"as {USER}", out)
@@ -94,7 +155,17 @@ class TestDriver(unittest.TestCase):
         self.assertEqual(self.counts(), {})
         self.assertFalse(os.path.exists(self.work_dir))     # the trial files live in a temporary directory
 
+    def test_each_table_reports_its_position_and_the_check_that_passed(self):
+        """A person watching the terminal can tell which table of how many is in progress and which check ran."""
+        message, out, _ = self.run_driver("--yes")
+        self.assertIsNone(message, out)
+        total = len(EXPECTED)
+        self.assertIn(f"[1/{total}] locations: loading 2 rows", out)
+        self.assertIn(f"[{total}/{total}] hl7_outbound_events: count checked:", out)
+        self.assertIn(f"[{total}/{total}] hl7_outbound_events: fingerprint matches the source files", out)
+
     def test_without_yes_nothing_is_inserted(self):
+        """--yes is the explicit consent to send real patient data."""
         message, out, _ = self.run_driver()
         self.assertIn("rerun with --yes", message)
         self.assertIn("rows to load", out)                  # the plan is printed first
@@ -113,6 +184,7 @@ class TestDriver(unittest.TestCase):
         self.assertIn("DROP USER", out)
 
     def test_a_table_that_already_has_rows_is_refused_and_nothing_is_loaded(self):
+        """A rerun would load every row twice and the loader user cannot TRUNCATE."""
         self.ch.query("INSERT INTO patient_secure.activity_events (metadata_eventId, metadata_tenantId, "
                       "metadata_occurredAt) VALUES ('seed-event', 'seed-tenant', 1)")
         message, out, _ = self.run_driver("--yes")
@@ -120,6 +192,7 @@ class TestDriver(unittest.TestCase):
         self.assertEqual(self.counts(), {"activity_events": 1})
 
     def test_allow_nonempty_checks_the_rows_gained(self):
+        """With --allow-nonempty the count check compares the gain, not the total."""
         self.ch.query("INSERT INTO patient_secure.activity_events (metadata_eventId, metadata_tenantId, "
                       "metadata_occurredAt) VALUES ('seed-event', 'seed-tenant', 1)")
         message, out, _ = self.run_driver("--yes", "--allow-nonempty")
@@ -127,28 +200,31 @@ class TestDriver(unittest.TestCase):
         self.assertEqual(self.count("activity_events"), EXPECTED["activity_events"] + 1)
 
     def test_a_count_mismatch_stops_at_that_table(self):
+        """A mismatch must stop the run before any later table is loaded."""
         self.assertIsNone(self.run_driver("--dry-run")[0])
         # convert for real, then claim one row more than was written for patient_audit_events
         self.assertIsNone(self.run_driver("--yes", "--tables", "locations")[0])
         for t in TABLES:
             self.ch.query(f"TRUNCATE TABLE patient_secure.{t}")
         report_path = os.path.join(self.work_dir, "conversion-report.json")
-        report = json.load(open(report_path))
-        for r in report:
-            if r["table"] == "patient_audit_events":
-                r["rows_written"] += 1
-        json.dump(report, open(report_path, "w"))
+        report = read_json(report_path)
+        for entry in report:
+            if entry["table"] == "patient_audit_events":
+                entry["rows_written"] += 1
+        write_json(report_path, report)
         message, out, _ = self.run_driver("--yes", "--reuse-converted")
         self.assertIn("patient_audit_events: the conversion wrote 3 rows but patient_secure.patient_audit_events gained 2",
                       message)
         self.assertEqual(self.counts(), {"locations": 2, "patient_audit_events": 2})   # stopped before activity_events
 
-    def test_tables_resumes_with_one_table(self):
+    def test_tables_loads_only_the_named_table(self):
+        """--tables is how a failed table is resumed after an admin has cleaned it."""
         message, out, _ = self.run_driver("--yes", "--tables", "hl7_outbound_events")
         self.assertIsNone(message, out)
         self.assertEqual(self.counts(), {"hl7_outbound_events": 1})
 
     def test_a_missing_table_and_a_missing_grant_are_named(self):
+        """The two most common setup problems must say which table or user."""
         self.ch.query("RENAME TABLE patient_secure.hl7_outbound_events TO patient_secure.hl7_outbound_events_away")
         self.addCleanup(self.ch.query, "RENAME TABLE patient_secure.hl7_outbound_events_away TO patient_secure.hl7_outbound_events")
         message, _, _ = self.run_driver("--dry-run")
@@ -159,17 +235,19 @@ class TestDriver(unittest.TestCase):
         self.assertIn(f"user {USER} cannot SELECT from patient_secure.locations", message)
 
     def test_wrong_password_fails_without_showing_it(self):
+        """An authentication failure must not echo the password back."""
         message, out, err = self.run_driver("--dry-run", env={**self.env, "CH_PASSWORD": "not-the-password-0000"})
         self.assertTrue(message.startswith("ERROR:"))
         self.assertNotIn("not-the-password-0000", message + out + err)
 
     def test_the_password_is_never_printed_and_never_a_command_line_option(self):
+        """A command-line password would show in the process list and shell history."""
         message, out, err = self.run_driver("--yes")
         self.assertNotIn(PASSWORD, (message or "") + out + err)
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             driver.main(["--input-dir", self.input_dir, "--password", "x"], self.env)
 
-    def test_password_file(self):
+    def test_a_password_file_is_read_and_its_content_is_never_printed(self):
         path = os.path.join(self._tmp.name, "pw")
         with open(path, "w") as f:
             f.write(PASSWORD + "\n")
@@ -178,12 +256,14 @@ class TestDriver(unittest.TestCase):
         self.assertIsNone(message, out)
         self.assertNotIn(PASSWORD, out + err)
 
-    def test_missing_environment(self):
+    def test_missing_environment_variables_are_named(self):
+        """Without a host, user or password the message names what to set."""
         for env, needle in [({}, "CH_HOST and CH_USER"), ({"CH_HOST": "h", "CH_USER": "u"}, "CH_PASSWORD_FILE")]:
             message, _, _ = self.run_driver("--dry-run", env=env)
             self.assertIn(needle, message)
 
     def test_consent_saves_is_not_loaded_by_default(self):
+        """Consent saves hold names and emails and are off unless asked for."""
         from test_convert_snowflake_extract import META_HEADER, meta, write_csv
         write_csv(self.input_dir, "patient_audit_consent_saves", META_HEADER + [
             "CONSENT_ID", "FIRST_NAME", "LAST_NAME", "EMAIL", "REQUIRED", "GRANTED", "CONSENT_VERSION", "CREATED_BY",
@@ -195,7 +275,8 @@ class TestDriver(unittest.TestCase):
         self.assertEqual(self.count("patient_audit_events"), 2)
         self.assertNotIn("WARNING", err)
 
-    def test_an_unclean_work_dir_is_refused(self):
+    def test_a_work_dir_holding_files_the_conversion_did_not_write_is_refused(self):
+        """The loader loads every .csv.gz in the directory, so a stale file would be loaded too."""
         os.makedirs(self.work_dir)
         open(os.path.join(self.work_dir, "patient_audit_events__ConsentSaved.csv.gz"), "wb").close()
         message, _, _ = self.run_driver("--yes")
@@ -223,13 +304,15 @@ class TestDriver(unittest.TestCase):
         return self.run_driver("--yes", "--reuse-converted", *args)
 
     def assert_nothing_leaked(self, *outputs, extra=()):
-        text = "\n".join(o or "" for o in outputs)
+        """No password, tenant, event id or `extra` value appears in the outputs or in the converter's output."""
+        text = "\n".join(o or "" for o in (*outputs, self.child_output.text))
         for secret in [PASSWORD, "tenant-alpha", "tenant-beta", *[fake_id(n) for n in range(1, 12)], *extra]:
             self.assertNotIn(secret, text)
 
     PATIENT_FILE = "patient_audit_events__PatientCreation.csv.gz"
 
     def test_load_checks_the_fingerprint_of_each_table(self):
+        """The fingerprint check runs once per table, after the count check."""
         message, out, err = self.run_driver("--yes")
         self.assertIsNone(message, out)
         self.assertEqual(out.count("fingerprint matches the source files"), len(EXPECTED))
@@ -237,6 +320,7 @@ class TestDriver(unittest.TestCase):
         self.assert_nothing_leaked(out, err)
 
     def test_varied_values_load_and_the_fingerprint_passes(self):
+        """Non-ASCII, empty values and a time before 1970 must not break the fingerprint comparison."""
         write_varied_activity(self.input_dir)         # non-ASCII and empty strings, a time before 1970
         message, out, err = self.run_driver("--yes")
         self.assertIsNone(message, out)
@@ -244,6 +328,7 @@ class TestDriver(unittest.TestCase):
         self.assert_nothing_leaked(out, err, extra=["ténant", "日本"])
 
     def test_crc32_in_clickhouse_equals_zlib(self):
+        """The fingerprint compares CRC32 computed by Python with CRC32 computed by ClickHouse; they must agree for every byte pattern."""
         samples = ["", "a", "tenant-alpha", fake_id(7), "ténant", "日本語", "\U0001f600 emoji", "line\nbreak\ttab",
                    "quote'\"back\\slash", "nul\x00byte", "x" * 100_000]
         for text in samples:
@@ -268,17 +353,20 @@ class TestDriver(unittest.TestCase):
         return header.index(name)
 
     def test_a_missing_row_is_a_count_mismatch_at_that_table(self):
+        """A truncated file is caught by the count check, before the fingerprint."""
         message = self.failing_load(self.PATIENT_FILE, lambda h, rows: rows.pop())
         self.assertIn("patient_audit_events: the conversion wrote 2 rows but patient_secure.patient_audit_events gained 1",
                       message)
         self.assertEqual(self.counts(), {"locations": 2, "patient_audit_events": 1})
 
     def test_an_extra_row_is_a_count_mismatch_at_that_table(self):
+        """A duplicated file row is caught by the count check."""
         message = self.failing_load(self.PATIENT_FILE, lambda h, rows: rows.append(list(rows[0])))
         self.assertIn("patient_audit_events: the conversion wrote 2 rows but patient_secure.patient_audit_events gained 3",
                       message)
 
     def test_an_altered_event_id_names_event_ids_only(self):
+        """The message must name the component that differs, so the person knows where to look."""
         def change(h, rows):
             rows[0][self.column(h, "metadata_eventId")] = fake_id(99)
         message = self.failing_load(self.PATIENT_FILE, change)
@@ -293,6 +381,7 @@ class TestDriver(unittest.TestCase):
         self.assertIn("differs from the source files in: tenant ids.", message)
 
     def test_a_time_shifted_by_a_second_names_the_times(self):
+        """The fingerprint uses whole seconds, so a one-second shift is visible."""
         def change(h, rows):
             i = self.column(h, "metadata_occurredAt")
             rows[0][i] = str(int(rows[0][i]) + 1000)
@@ -300,6 +389,7 @@ class TestDriver(unittest.TestCase):
         self.assertIn("differs from the source files in: times, latest time.", message)
 
     def test_a_duplicated_row_offset_by_a_deleted_one_is_caught_though_the_count_matches(self):
+        """The case a bare row count cannot see."""
         def change(h, rows):
             rows[1] = list(rows[0])
         message = self.failing_load(self.PATIENT_FILE, change)
@@ -315,6 +405,7 @@ class TestDriver(unittest.TestCase):
         self.assertEqual(self.counts(), {"locations": 2})
 
     def test_allow_nonempty_uses_the_difference_before_and_after(self):
+        """Rows already in the table are subtracted out, so the check still holds."""
         seed = ("INSERT INTO patient_secure.{t} (metadata_eventId, metadata_tenantId, metadata_occurredAt) "
                 "VALUES ('seed-event', 'seed-tenant', 5000)")
         for t in ("activity_events", "patient_audit_events"):
@@ -327,6 +418,7 @@ class TestDriver(unittest.TestCase):
         self.assert_nothing_leaked(out, err, extra=["seed-event", "seed-tenant"])
 
     def test_a_mismatch_in_a_table_that_had_rows_does_not_advise_truncate(self):
+        """TRUNCATE would delete the rows that were there before the load."""
         self.ch.query("INSERT INTO patient_secure.patient_audit_events (metadata_eventId, metadata_tenantId, "
                       "metadata_occurredAt) VALUES ('seed-event', 'seed-tenant', 5000)")
         def change(h, rows):
@@ -337,17 +429,19 @@ class TestDriver(unittest.TestCase):
         self.assertNotIn("seed-event", message)
 
     def test_a_report_without_fingerprints_is_refused_before_anything_is_loaded(self):
+        """A report from an older converter would otherwise be loaded unchecked."""
         self.convert_into_work_dir()
         path = os.path.join(self.work_dir, "conversion-report.json")
-        report = json.load(open(path))
-        for r in report:
-            del r["fingerprint"]
-        json.dump(report, open(path, "w"))
+        report = read_json(path)
+        for entry in report:
+            del entry["fingerprint"]
+        write_json(path, report)
         message, out, _ = self.reuse()
         self.assertIn("has no fingerprint in the conversion report", message)
         self.assertEqual(self.counts(), {})
 
     def test_the_dry_run_runs_the_fingerprint_query_on_every_table(self):
+        """A user who can count rows but not read the columns must fail in the dry run, not after loading."""
         message, out, _ = self.run_driver("--dry-run")
         self.assertIsNone(message, out)
         self.assertEqual(out.count("fingerprint query ran"), len(EXPECTED))
@@ -359,6 +453,50 @@ class TestDriver(unittest.TestCase):
         self.addCleanup(self.ch.query, f"REVOKE SELECT(metadata_eventId) ON {user_table} FROM {USER}")
         message, _, _ = self.run_driver("--dry-run")
         self.assertIn(f"the user cannot run the fingerprint query on {user_table}", message)
+
+
+class TestEnvironmentAndErrorText(unittest.TestCase):
+    """The parts of the driver that need no server: where the password comes from and what an error may show."""
+
+    def password_file(self, content):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = os.path.join(directory.name, "password")
+        with open(path, "w") as f:
+            f.write(content)
+        return path
+
+    def test_a_password_file_that_beats_the_password_variable_is_announced(self):
+        """A stale CH_PASSWORD_FILE silently winning over a corrected CH_PASSWORD is the commonest login problem."""
+        env = {"CH_PASSWORD_FILE": self.password_file("from-the-file\n"), "CH_PASSWORD": "from-the-variable"}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            password = driver._read_password(env, "CH_PASSWORD_FILE", "CH_PASSWORD")
+        self.assertEqual(password, "from-the-file")
+        self.assertIn("CH_PASSWORD is set as well and is ignored: CH_PASSWORD_FILE wins", out.getvalue())
+        self.assertNotIn("from-the-file", out.getvalue())
+        self.assertNotIn("from-the-variable", out.getvalue())
+
+    def test_an_unreadable_password_file_says_what_to_do_and_never_shows_the_password(self):
+        env = {"CH_PASSWORD_FILE": "/no/such/password-file", "CH_PASSWORD": "from-the-variable"}
+        with self.assertRaises(driver.DriverError) as caught, contextlib.redirect_stdout(io.StringIO()):
+            driver._read_password(env, "CH_PASSWORD_FILE", "CH_PASSWORD")
+        self.assertIn("cannot read CH_PASSWORD_FILE", str(caught.exception))
+        self.assertIn("unset it to use CH_PASSWORD", str(caught.exception))
+        self.assertNotIn("from-the-variable", str(caught.exception))
+
+    def test_a_failed_connection_is_shown_with_its_reason(self):
+        """A reset connection or an IP allowlist block must name the host and the reason, not a mask of the words."""
+        text = ("connection to ch.example.invalid failed: [Errno 104] Connection reset by peer (the request may "
+                "or may not have been applied)")
+        self.assertEqual(driver._error_summary(text), text)
+
+    def test_a_clickhouse_error_is_shown_as_its_code_name_and_a_mask_only(self):
+        """The text of a ClickHouse error can quote the row that failed."""
+        text = "HTTP 400: Code: 27. DB::Exception: Cannot parse input: 'secret-value-123' (CANNOT_PARSE_INPUT_ASSERTION_FAILED)"
+        shown = driver._error_summary(text)
+        self.assertIn("ClickHouse error 27", shown)
+        self.assertNotIn("secret-value-123", shown)
 
 
 if __name__ == "__main__":
