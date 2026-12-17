@@ -59,7 +59,7 @@ For `PS_DB_INTEGRATION` the command it runs per table is
 `convert_snowflake_extract.py` turns the event-level CSV extracts of the Snowflake dev tables into
 `<bronze_table>__<Variant>.csv.gz` files, the layout `common/load_clickhouse.py` (shared with the synthetic-data feature) loads (the header is the Bronze column
 names; columns without a source are left out and take their defaults). `load_snowflake_extract.py` converts and
-loads them one table at a time and checks the counts.
+loads them one table at a time and checks each table's row count and a fingerprint (see "The fingerprint check").
 
 **The extracts and the converted files hold real patient data** (names, emails, dates of birth, patient ids). Keep
 both out of git (the converter refuses an output directory inside this repo, and `.gitignore` covers
@@ -108,7 +108,7 @@ python3 load_snowflake_extract.py --work-dir <same dir> --reuse-converted --yes
 
 Order: locations, patient_audit_events, activity_events, data_import_events, face_biometric_events,
 configuration_audit_events, hl7_outbound_events. After each table the driver compares `SELECT count()` with the
-rows the conversion wrote and stops at the first mismatch or error. A table that already has rows is refused
+rows the conversion wrote, then the fingerprint (below), and stops at the first mismatch or error. A table that already has rows is refused
 (a rerun would load each row twice) unless `--allow-nonempty`. `--yes` is required for any insert.
 The password comes from the environment only; the driver has no password option.
 
@@ -123,11 +123,62 @@ them: pre-demographics-update verifications, face identifications, verifications
 converted. `--idv` converts `id_proofing_inquiries` into `icp_idv.idv_proofing_events_silver_mv` rows, which the
 driver does not load (the table is owned by the IDV pipeline).
 
+### The fingerprint check
+
+The count cannot see a column that was converted wrongly, rows that were mangled or truncated, or a duplicated row
+that offsets a missing one. So the converter also records, for every row it writes, from the raw CSV strings before
+any conversion: the number of rows, the sum of `CRC32` of the event ids (`EVENT_ID`), the sum of `CRC32` of the
+tenant ids, and the sum, minimum and maximum of the whole seconds of the event time (`OCCURRED_AT`, read as UTC, the
+fraction dropped; it is parsed separately from the converter's own timestamp conversion). For `locations` it records the
+count and the sums of `CRC32` of `TENANT_ID` and of `ID`. Rows the configuration filter drops are not counted, and the
+fingerprints of the variant files that feed one table are added together. `CRC32` is the zlib checksum of the UTF-8
+bytes; ClickHouse's `CRC32` gives the same value (the tests check this, including for non-ASCII and empty strings).
+
+The driver reads the same figures from the table with one aggregate query (`SELECT count(), sum(CRC32(metadata_eventId)),
+sum(CRC32(metadata_tenantId)), sum of the event seconds, min, max FROM patient_secure.<table>`) before loading it and
+again after, and compares the difference with the expected fingerprint. The earliest and latest time are compared only
+when the table was empty before; with `--allow-nonempty` the rows already there are subtracted out, so those loads are
+checked too. The sums are UInt64 and Int64 values of whole seconds, which cannot overflow at the sizes here.
+
+What it proves: the loaded table holds the same event ids, tenant ids and event times as the source files, with the
+same number of rows. What it does not prove: that every other column (names, JSON, matches, the other timestamps) was
+converted correctly, and a checksum sum can in principle collide, so it is strong evidence, not a proof, that the rows
+are identical. It also does not check rows that were already in a table with `--allow-nonempty`.
+
+`conversion-report.json` has a `fingerprint` object for each file (kind, count and the sums); `--reuse-converted` reads
+them back and adds the files of a table together. A report written before this check existed has none and is refused:
+convert again. `--dry-run` computes the expected fingerprint for its trial rows but cannot compare it; it runs the
+before-load query on each target table so a missing SELECT shows up there (the user needs only SELECT, which the
+grants above give).
+
+Cost: the query scans the table once before and once after the load, reading three columns (two for `locations`) and
+hashing the string ones. The before query on an empty table is instant. `patient_audit_events` is the biggest, about
+25 million rows, so each of its two scans touches 25 million values per column; expect seconds to a few tens of seconds
+on a normal ClickHouse server (an estimate: not measured on Cloud or on real data).
+
+### When the fingerprint differs
+
+The messages, none of which holds a row value or a checksum:
+- `<table>: the conversion wrote N rows but patient_secure.<table> gained M ...` the count check, run first: rows
+  are missing or extra.
+- `<table>: the row count matched but the fingerprint of the loaded rows differs from the source files in: <list>.`
+  The list names what differs: `event ids`, `tenant ids` (`location ids` for locations), `times` (the sum of seconds),
+  `earliest time`, `latest time`. A changed id or tenant, a changed time, or a duplicated row offsetting a missing one
+  each name the component that changed.
+- `the user cannot run the fingerprint query on patient_secure.<table>`: grant SELECT on the table (a dry run finds this).
+- `<file> has no fingerprint in the conversion report`: the report is from an older converter; convert again.
+
+On a difference the table is loaded but wrong, and nothing after it was loaded. Do not rerun blindly. If the table was
+empty before, an admin runs `TRUNCATE TABLE patient_secure.<table>`; if it held rows before (`--allow-nonempty`) an
+admin must decide which rows to delete. Then find the cause (a stale or edited file in the work directory, a changed
+extract, a converter bug) before loading again with `--tables <table>`.
+
 ### When a load fails
 
 A failed table is partially loaded. The loader user cannot TRUNCATE, and a rerun would load the rows that
 already arrived a second time, so never rerun blindly.
-1. Read the driver's message: it names the table and, for a count mismatch, the numbers.
+1. Read the driver's message: it names the table and, for a count mismatch, the numbers; for a fingerprint
+   difference, the components (see "When the fingerprint differs").
 2. An admin runs `TRUNCATE TABLE patient_secure.<table>;`
 3. Rerun for that table only: `python3 load_snowflake_extract.py --work-dir <same dir> --reuse-converted --tables <table> --yes`,
    then the tables after it in one run: `--tables <failed table> <next table> ...` (finished tables are refused as non-empty).

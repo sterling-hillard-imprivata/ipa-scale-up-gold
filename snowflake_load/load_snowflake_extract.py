@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 Convert Snowflake extracts and load them into the Bronze tables of a ClickHouse server, one table at a
-time, checking every table's row count against what the conversion wrote.
+time, checking every table's row count and a fingerprint (sums of checksums of its event ids, tenant ids
+and event times) against what the conversion read from the source files.
 
 The connection comes from the environment only, so a password is never typed on a command line, shown
 in the process list or printed:
@@ -32,6 +33,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 COMMON = os.path.join(os.path.dirname(HERE), "common")
 sys.path.insert(0, COMMON)
 
+import fingerprint  # noqa: E402
 import load_clickhouse  # noqa: E402
 from convert_snowflake_extract import mask  # noqa: E402
 
@@ -148,6 +150,40 @@ def expected_rows(report) -> dict:
     return totals
 
 
+def expected_fingerprints(report) -> dict:
+    """{Bronze table: the fingerprint of the source rows written across its variant files}, read from the
+    conversion report. A report made before fingerprints existed is refused rather than loaded unchecked."""
+    parts = {}
+    for r in report:
+        if r["table"] == "idv_proofing_events_silver_mv":
+            continue
+        if not r.get("fingerprint"):
+            raise DriverError(f"{os.path.basename(r['path'])} has no fingerprint in the conversion report; "
+                              "convert again (leave out --reuse-converted)")
+        try:
+            parts.setdefault(r["table"], []).append(fingerprint.Fingerprint.from_dict(r["fingerprint"]))
+        except (KeyError, ValueError) as e:
+            raise DriverError(f"the fingerprint of {os.path.basename(r['path'])} in the conversion report is "
+                              f"unreadable ({e}); convert again") from None
+    return {table: fingerprint.sum_of(fps) for table, fps in parts.items()}
+
+
+def table_fingerprint(conn, table) -> "fingerprint.Fingerprint":
+    """The fingerprint of what the table holds now. One scan of the table; needs only SELECT."""
+    try:
+        text = conn.query(fingerprint.query_for(table), DATABASE)
+    except RuntimeError as e:
+        text = str(e)
+        if "Code: 497" in text or "ACCESS_DENIED" in text:
+            raise DriverError(f"the user cannot run the fingerprint query on {DATABASE}.{table}; "
+                              "it needs SELECT on the table") from None
+        raise DriverError(f"cannot read the fingerprint of {DATABASE}.{table}: {_error_summary(text)}") from None
+    try:
+        return fingerprint.parse_clickhouse_row(table, text)
+    except ValueError as e:
+        raise DriverError(f"unexpected answer to the fingerprint query on {DATABASE}.{table}: {e}") from None
+
+
 def ordered(tables) -> list:
     return [t for t in LOAD_ORDER if t in tables] + sorted(t for t in tables if t not in LOAD_ORDER)
 
@@ -175,9 +211,11 @@ def _run_loader(args, settings, work_dir, table, dry_run) -> subprocess.Complete
     return subprocess.run(cmd, capture_output=True, text=True, env=child_env)
 
 
-def load_table(args, settings, conn, work_dir, table, expected, before) -> float:
-    """Load one table and check its count. Returns the seconds taken. Raises DriverError at the first problem."""
+def load_table(args, settings, conn, work_dir, table, expected, before, expected_fp) -> float:
+    """Load one table and check its count, then its fingerprint. Returns the seconds taken. Raises
+    DriverError at the first problem."""
     started = time.monotonic()
+    fp_before = table_fingerprint(conn, table)
     result = _run_loader(args, settings, work_dir, table, dry_run=False)
     # The loader prints file names, event types and row counts. Its error lines can carry ClickHouse's text.
     progress = [line for line in result.stdout.splitlines() if "ERROR" not in line]
@@ -195,6 +233,21 @@ def load_table(args, settings, conn, work_dir, table, expected, before) -> float
             f"(was {before:,}, now {after:,}). Stopped; nothing after this table was loaded. "
             f"An admin should TRUNCATE TABLE {DATABASE}.{table} and rerun with --tables {table}.")
     print(f"  checked: {DATABASE}.{table} gained {loaded:,} rows, as converted")
+    wrong = fingerprint.differences(expected_fp, fp_before, table_fingerprint(conn, table))
+    if wrong:
+        names = ", ".join(fingerprint.LABELS[k] for k in wrong)
+        if before:
+            cleanup = (f"{DATABASE}.{table} held rows before this load, so TRUNCATE would remove them too; an "
+                       "admin must decide which rows to delete")
+        else:
+            cleanup = f"An admin should TRUNCATE TABLE {DATABASE}.{table}"
+        raise DriverError(
+            f"{table}: the row count matched but the fingerprint of the loaded rows differs from the source "
+            f"files in: {names}. The loaded table does not hold what the extract held. Stopped; nothing after "
+            f"this table was loaded. {cleanup}, then find the cause before loading again (see 'When the "
+            "fingerprint differs' in the README).")
+    parts = "tenant ids, location ids" if table == "locations" else "event ids, tenant ids, times"
+    print(f"  fingerprint matches the source files ({parts})")
     return time.monotonic() - started
 
 
@@ -243,6 +296,7 @@ def run(args, env) -> None:
         else:
             report = _convert(args, work_dir, args.limit_rows or (DRY_RUN_LIMIT_ROWS if args.dry_run else None))
         expected = expected_rows(report)
+        expected_fp = expected_fingerprints(report)
         converted = {os.path.basename(r["path"]) for r in report}
         stale = sorted(f for f in os.listdir(work_dir) if f.endswith(".csv.gz") and f not in converted)
         if stale:
@@ -268,11 +322,13 @@ def run(args, env) -> None:
 
         if args.dry_run:
             for table in tables:
+                table_fingerprint(conn, table)      # a permission problem on the aggregate shows up here
+                print(f"{table}: fingerprint query ran; expecting {expected_fp[table].values['count']:,} rows")
                 result = _run_loader(args, settings, work_dir, table, dry_run=True)
                 if result.returncode != 0:
                     raise DriverError(f"the loader could not read the converted files of {table}: "
                                       f"{_error_summary(result.stdout + result.stderr)}")
-            print("\ndry run: the trial files parse and the preflight passed. Nothing was sent.")
+            print("\ndry run: the trial files parse, the preflight and the fingerprint query passed. Nothing was sent.")
             return
         if not args.yes:
             raise DriverError("this sends real patient data to the server above. Read the plan, then rerun "
@@ -281,7 +337,8 @@ def run(args, env) -> None:
         results = []
         for table in tables:
             print(f"\n== {table}")
-            seconds = load_table(args, settings, conn, work_dir, table, expected[table], before[table])
+            seconds = load_table(args, settings, conn, work_dir, table, expected[table], before[table],
+                                 expected_fp[table])
             results.append((table, expected[table], seconds))
 
     print("\nfinal report (counts only)")
