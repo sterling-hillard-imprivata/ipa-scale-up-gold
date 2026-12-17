@@ -8,7 +8,7 @@ from an aggregate profile of the real Snowflake data (`snowflake_profile.json`, 
 the profile holds counts and rates only). `local_check.py` and `view_checks.py` run the views against generated data in a
 local `clickhouse` binary; `cloud_check.py` runs read-only checks on a cloud instance. See `synthetic/README.md`.
 
-**Snowflake extract loading (`snowflake_load/`).** Converts the event-level CSV extracts of the Snowflake dev tables into
+**Snowflake extract loading (`snowflake_load/`).** `export_snowflake_extracts.py` exports the extract tables from Snowflake to CSV with the `snow` CLI (replacing the manual `snow sql` per table); the converter then turns the CSV extracts into
 Bronze-shaped files and loads them into ClickHouse table by table, checking the counts. The scripts never create
 tables. See `snowflake_load/README.md`, which also covers the loader user, failure handling and expected counts.
 

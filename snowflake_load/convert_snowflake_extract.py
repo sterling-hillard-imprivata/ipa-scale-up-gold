@@ -72,6 +72,7 @@ from dataclasses import dataclass
 from typing import Iterator, Optional
 
 import fingerprint
+import repo_guard
 
 
 # ---------------------------------------------------------------------------
@@ -80,7 +81,7 @@ import fingerprint
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The folder is one level inside the repository; output anywhere under the root is refused, not just here.
-REPO_ROOT = os.path.dirname(HERE)
+REPO_ROOT = repo_guard.REPO_ROOT
 DEFAULT_OUTPUT_DIR = os.path.join(tempfile.gettempdir(), "snowflake-bronze-converted")
 REPORT_FILE_NAME = "conversion-report.json"    # the driver reads it by this name
 
@@ -1086,8 +1087,7 @@ def main(argv=None) -> None:
         sys.exit(f"ERROR: {error}")
     if not os.path.isdir(args.input_dir):
         ap.error(f"--input-dir {args.input_dir} is not a directory")
-    repo = REPO_ROOT + os.sep
-    if os.path.abspath(args.output_dir).startswith(repo):
+    if repo_guard.is_inside_repo(args.output_dir):
         ap.error("--output-dir is inside the repository; converted output holds real patient data and must stay outside it")
     if "consent_saves" in args.include:
         print("WARNING: consent saves hold first names, last names and emails of patients.", file=sys.stderr)

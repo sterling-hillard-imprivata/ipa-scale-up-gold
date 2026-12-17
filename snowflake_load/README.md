@@ -5,6 +5,55 @@ below from inside this folder (`cd snowflake_load`); the tests run with `python3
 it drives lives in `../common/load_clickhouse.py`. Synthetic data generation is a separate feature: see
 `../synthetic/README.md`.
 
+## Exporting from Snowflake
+
+`export_snowflake_extracts.py` replaces running `snow sql ... --format csv -q "select * from <table>" > <table>.csv` by
+hand for each table. It writes one `<table>.csv` per table (the table name lower-cased, with underscores, for example
+`activity_demographic_identifications.csv`), which is what the converter below reads. The table list and each table's
+Snowflake schema come from `snowflake_extract_mapping.json`, the file the converter uses, so the two cannot drift apart:
+the default is the 16 tables the converter converts by default; `--include <name>` / `--exclude <name>` work as in the
+converter (`--idv` adds `id_proofing_inquiries`). Authentication is the `snow` CLI's own (it may open a browser for
+SSO); the script never handles a password or token. Install and configure `snow` first.
+
+**The files are real patient data** (names, emails, dates of birth, patient ids). They are kept outside the repository
+(an `--output-dir` inside it is refused), the directory is created with mode 0700 and the files with 0600, and the
+script prints table names, row counts, sizes and seconds only, never a value.
+
+```
+cd snowflake_load
+
+# the environment is chosen on purpose: --connection and --database have no default, and both are echoed back first
+python3 export_snowflake_extracts.py --connection <snow connection> --database <Snowflake database> --output-dir <dir outside the repo>
+
+# cut every event table at the same moment (UTC), so the files are one consistent snapshot
+python3 export_snowflake_extracts.py --connection <snow connection> --database <Snowflake database> --output-dir <dir> --until '2026-11-17 09:00:00'
+
+# tables that are off by default, and keep going after a failed table
+python3 export_snowflake_extracts.py --connection <snow connection> --database <Snowflake database> --output-dir <dir> --include consent_saves --keep-going
+```
+
+For `PS_DB_INTEGRATION` the command it runs per table is
+`snow sql -c <connection> --role PS_ALL_TENANTS --warehouse PS_WH_QUERIES --format csv -q "select * from PS_DB_INTEGRATION.BUSINESS.<TABLE>"`
+(`PS_REFERENCE_DATA.LOCATIONS` for locations). `--role` and `--warehouse` can be changed; `--connection`, `--role`,
+`--warehouse` and `--database` accept letters, digits and `_` only (the connection also `-`).
+
+- **Why `--until`.** The tables are exported one after another, which can take hours, while events keep arriving.
+  Without `--until` the files are not one snapshot. `--until` adds `where OCCURRED_AT <= '<timestamp>'` to every event
+  table. It is not applied to `locations`, which has no `OCCURRED_AT`.
+- **Safe writes.** Each file is written under a hidden temporary name and renamed only after `snow` exited 0, the output
+  parses as CSV and its header has the columns the converter reads. A failed or empty export leaves no file. The run
+  stops at the first failed table unless `--keep-going`; the exit code is non-zero if any table failed.
+- **Verify.** After each export the script runs `select count(*)` (with the same `where`) and compares it with the data
+  rows in the file, counted the way the converter reads it. A mismatch fails the table and shows both numbers and the
+  difference. The count and the export are separate statements, so a table that is still receiving events can differ by
+  a few rows; use `--until` for a deterministic comparison. `--no-verify` skips the count: faster, but a truncated export
+  is no longer detected.
+- **Resume.** A table whose file already exists and verifies (header and count) is skipped, so re-running after an
+  interruption is cheap; `--force` exports everything again. A long export may outlive the `snow` session: re-authenticate
+  (the next `snow` call opens the browser again) and run the same command.
+- **Next step.** The run ends with the converter command for the exported files, for example
+  `python3 convert_snowflake_extract.py --input-dir <dir>`; then follow the runbook below. Delete the CSVs when done.
+
 ## Loading the Snowflake extracts into Bronze
 
 `convert_snowflake_extract.py` turns the event-level CSV extracts of the Snowflake dev tables into
