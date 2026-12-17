@@ -72,16 +72,19 @@ def write_varied_activity(directory):
 
 class TestUnits(unittest.TestCase):
     def test_whole_seconds_round_down_and_read_utc(self):
+        """The fingerprint uses whole seconds rounded down, matching floor() in the ClickHouse query."""
         self.assertEqual(fp.whole_seconds("1970-01-01T00:00:01.999"), 1)
         self.assertEqual(fp.whole_seconds("1969-12-31T23:59:58.5"), -2)
         self.assertEqual(fp.whole_seconds("2025-03-04 05:06:07Z"), calendar.timegm((2025, 3, 4, 5, 6, 7)))
 
     def test_whole_seconds_reject_other_shapes(self):
+        """A time the fingerprint cannot read must raise, never be guessed."""
         for bad in ["", "2025-03-04", "2025-13-04T05:06:07", "2025-03-04T24:00:00", "yesterday", "2025-03-04T05:06:07+02:00"]:
             with self.assertRaises(ValueError, msg=bad):
                 fp.whole_seconds(bad)
 
-    def test_dict_round_trip_and_addition(self):
+    def test_fingerprints_survive_json_and_variant_files_add_up(self):
+        """The report stores fingerprints as JSON and the driver adds the variant files of a table together."""
         a, b = fp.Fingerprint(), fp.Fingerprint()
         a.add_event("e1", "t1", "2025-01-01T00:00:10")
         b.add_event("e2", "t2", "2025-01-01T00:00:05")
@@ -93,6 +96,7 @@ class TestUnits(unittest.TestCase):
         self.assertEqual(fp.sum_of([fp.Fingerprint(), a]).values, a.values)    # an empty part changes nothing
 
     def test_differences_name_the_components(self):
+        """The driver's message is built from the components this returns."""
         expected, empty = fp.Fingerprint(), fp.Fingerprint()
         expected.add_event("e1", "t1", "2025-01-01T00:00:10")
         after = fp.Fingerprint()
@@ -104,7 +108,8 @@ class TestUnits(unittest.TestCase):
         both = before.plus(expected)
         self.assertEqual(fp.differences(expected, before, both), [])
 
-    def test_parse_clickhouse_row(self):
+    def test_a_clickhouse_row_parses_into_a_fingerprint_and_a_short_row_is_rejected(self):
+        """An empty table must read as 'no earliest or latest time', not as 1970."""
         self.assertEqual(fp.parse_clickhouse_row("activity_events", "0\t0\t0\t0\t0\t0\n").values["seconds_min"], None)
         got = fp.parse_clickhouse_row("locations", "2\t10\t20\n")
         self.assertEqual(got.values, {"count": 2, "tenant_crc_sum": 10, "id_crc_sum": 20})
@@ -132,6 +137,7 @@ class TestConverterFingerprint(Workspace):
                          (sum(expected["seconds"]), min(expected["seconds"]), max(expected["seconds"])))
 
     def test_variant_files_add_up_and_match_the_source_rows(self):
+        """The expected values are computed from the CSV with separate code, so the converter is not checked against itself."""
         report, fps = self.converted()
         expected = merged([source_fingerprint(self.input_dir, "activity_identifications"),
                            source_fingerprint(self.input_dir, "activity_verifications")])
@@ -142,6 +148,7 @@ class TestConverterFingerprint(Workspace):
         self.assertEqual(sorted(r["fingerprint"]["count"] for r in files), [2, 3])
 
     def test_rows_the_configuration_filter_drops_are_not_counted(self):
+        """Only rows that are written are loaded, so only they may be in the fingerprint."""
         _, fps = self.converted()
         expected = source_fingerprint(self.input_dir, "configuration_audit", keep=lambda r: r["NAME"] == "custom-settings")
         everything = source_fingerprint(self.input_dir, "configuration_audit")
@@ -155,12 +162,14 @@ class TestConverterFingerprint(Workspace):
         return self.converted(*args)
 
     def test_locations_fingerprint_uses_tenant_and_id(self):
+        """Locations have no event time or event id."""
         _, fps = self.converted()
         expected = source_fingerprint(self.input_dir, "locations", columns=("TENANT_ID", "ID"))
         self.assertEqual(fps["locations"].values,
                          {"count": 2, "tenant_crc_sum": expected["sums"][0], "id_crc_sum": expected["sums"][1]})
 
     def test_limit_rows_and_jobs(self):
+        """A trial and a parallel run must give the same fingerprint as a serial one."""
         _, one = self.converted("--limit-rows", "1")
         self.assertEqual(one["activity_events"].values["count"], 2)             # one row from each variant file
         _, serial = self._again()
@@ -168,6 +177,7 @@ class TestConverterFingerprint(Workspace):
         self.assertEqual({t: f.values for t, f in serial.items()}, {t: f.values for t, f in parallel.items()})
 
     def test_the_idv_table_has_no_fingerprint_and_is_left_out(self):
+        """The driver does not load the IDV table."""
         report, fps = self.converted("--idv")
         idv = [r for r in report if r["table"] == "idv_proofing_events_silver_mv"]
         self.assertEqual(len(idv), 1)
@@ -175,6 +185,7 @@ class TestConverterFingerprint(Workspace):
         self.assertNotIn("idv_proofing_events_silver_mv", fps)
 
     def test_a_report_without_fingerprints_is_refused(self):
+        """Refusing is safer than loading with no check."""
         report, _ = self.converted()
         del report[0]["fingerprint"]
         with self.assertRaises(driver.DriverError) as caught:

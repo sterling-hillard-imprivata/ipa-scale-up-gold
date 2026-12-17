@@ -61,9 +61,11 @@ Order: locations, patient_audit_events, activity_events, data_import_events, fac
 configuration_audit_events, hl7_outbound_events. After each table the driver compares `SELECT count()` with the
 rows the conversion wrote, then the fingerprint (below), and stops at the first mismatch or error. A table that already has rows is refused
 (a rerun would load each row twice) unless `--allow-nonempty`. `--yes` is required for any insert.
-The password comes from the environment only; the driver has no password option.
+The password comes from the environment only; the driver has no password option. Each line about a table starts
+`[<position>/<tables>] <table>:` (for example `[4/7] activity_events: deleting 1,234,567 rows in the window as <user>`),
+and shows counts and names only.
 
-To run the pieces by hand: `python3 convert_snowflake_extract.py --input-dir <extracts> --output-dir <dir> --jobs 4` and
+To run the pieces by hand: `python3 convert_snowflake_extract.py --input-dir <extracts> --output-dir <dir> --jobs 4` (add `--from`, `--until` and `--cuts-file` for an event-time window, see "Overlap with data already in ClickHouse") and
 `python3 ../common/load_clickhouse.py --host $CH_HOST --user ps_dev_loader --database patient_secure --input-dir <dir> [--tables <table>]`
 (password from `CH_PASSWORD_FILE` or `CH_PASSWORD`; HTTPS on 8443).
 
@@ -138,6 +140,245 @@ already arrived a second time, so never rerun blindly.
 5. Loading with `common/load_clickhouse.py` directly: `--skip-inserts` applies to SQL files only, so for CSV the unit of
    resume is a whole table.
 
+### Overlap with data already in ClickHouse
+
+The target may already hold Bronze events (live, from Kafka) for a recent period while the extract holds the same
+events and older ones. Loading the extract as is would duplicate the overlap (same event ids), and a Silver view could
+pick the less complete converted row. Two modes handle it, chosen per run with `--overlap`; they live only in
+`convert_snowflake_extract.py`, `load_snowflake_extract.py` and this README. The exporter (`export_snowflake_extracts.py`)
+is unchanged. Without `--overlap`, `--from` and `--until` the driver behaves exactly as described above (a table that
+already has rows is refused).
+
+**The window.** `[from, until]`, both ends inclusive, on the event time (`OCCURRED_AT` in the extract,
+`metadata_occurredAt` in ClickHouse, UTC), compared at millisecond precision: a row is inside when
+`from_ms <= t_ms <= until_ms`. `--from` and `--until` are whole-second timestamps `'YYYY-MM-DD HH:MM:SS'`, validated
+with the same strict pattern as the exporter's `--until`, which `until` normally repeats (the exporter's
+`where OCCURRED_AT <= 'ts'`). The loader does not read the exporter's settings; type the same value. A row at
+`from - 1 ms` or `until + 1 ms` is outside. `locations` has no event time and is not part of any window: it follows the
+old rule (refused when it already has rows, unless `--allow-nonempty`). To load events without it, leave it out with
+`--exclude locations` or name the event tables in `--tables`; to bring it in on a server that already has locations, use
+a staging table (load into a new empty table, then `INSERT ... SELECT` the missing rows) rather than `--allow-nonempty`.
+
+In a window mode a table passes the preflight when it holds no rows inside the window it is about to receive; rows
+outside are allowed. The converter takes the same options (`--from`, `--until`, and `--cuts-file`, a JSON object of
+Bronze table to `'YYYY-MM-DD HH:MM:SS.mmm'` meaning "only rows strictly before this time"); rows it leaves out are counted
+in `rows_outside_window` of `conversion-report.json` (apart from `rows_filtered`, the configuration filter), the window
+and the cut used are recorded per file, and the fingerprint covers exactly the rows written. The driver refuses
+`--reuse-converted` files made for a different window (or for none).
+
+#### Choosing
+
+| | `--overlap skip` | `--overlap replace` |
+|---|---|---|
+| What it does | Imports only the Snowflake rows strictly older than the earliest event ClickHouse already holds, per table | Deletes the window's rows in ClickHouse, then loads the extract's rows for the window |
+| Deletes anything | No | Yes, no undo |
+| Users | the loader user | the loader user and a separate delete user |
+| Use it when | ClickHouse's live rows should win and the extract fills in the past | the extract is the better copy of the window (the converted row is more complete than the live one) |
+| `--from`/`--until` | optional (they narrow the import) | both required |
+
+#### skip
+
+```
+cd snowflake_load
+export CH_HOST=<host>  CH_USER=ps_dev_loader
+export CH_PASSWORD_FILE=<path of a file holding the password>
+
+# 1. dry run: prints, per table, the cut (the earliest event ClickHouse holds, a timestamp, no row values), the
+#    Snowflake rows that would be imported and the rows left out; sends nothing
+python3 load_snowflake_extract.py --input-dir <extracts> --overlap skip --until '<exporter until>' --dry-run
+
+# 2. the real run (add --reuse-converted --work-dir <dir> after a first run without --yes to skip converting again)
+python3 load_snowflake_extract.py --input-dir <extracts> --work-dir <empty dir outside the repo> --overlap skip --until '<exporter until>' --yes
+```
+
+The preflight runs before the conversion because the cuts come from ClickHouse: per event table
+`min(metadata_occurredAt)`, and no cut for an empty table. In window modes `--dry-run` converts the whole extract into a
+temporary directory (deleted when it ends) so that the counts are the real ones; `--limit-rows` makes them a trial's.
+`--reuse-converted` refuses when a table's earliest ClickHouse event is now older than the cut recorded in the report (or
+the table was empty then and holds rows now): convert again. A table with no row to import is skipped.
+
+If a skip load fails partway, the table holds some of the rows. The driver leaves `skip-load-in-progress.json` in the work
+directory and refuses to run again while it exists, because a new run would derive a new, older cut from the partial rows
+and silently skip what was not yet loaded. Recovery, with the message the driver prints: an admin removes the rows the
+run added, `ALTER TABLE patient_secure.<table> DELETE WHERE metadata_occurredAt < <cut in ms>` (nothing older than the
+cut was in the table before the run), or `TRUNCATE TABLE` when the table was empty before; then deletes the marker file
+and runs again with `--tables <table> ...`.
+
+#### replace
+
+The loader user (INSERT, SELECT) must never get delete rights, so the delete uses a separate user. An admin creates it
+for the run and drops it afterwards:
+
+```sql
+CREATE USER ps_dev_deleter IDENTIFIED WITH sha256_password BY '<generated password>' VALID UNTIL '<a day out>';
+GRANT ALTER DELETE ON patient_secure.patient_audit_events      TO ps_dev_deleter;
+GRANT ALTER DELETE ON patient_secure.activity_events           TO ps_dev_deleter;
+GRANT ALTER DELETE ON patient_secure.data_import_events        TO ps_dev_deleter;
+GRANT ALTER DELETE ON patient_secure.face_biometric_events     TO ps_dev_deleter;
+GRANT ALTER DELETE ON patient_secure.configuration_audit_events TO ps_dev_deleter;
+GRANT ALTER DELETE ON patient_secure.hl7_outbound_events       TO ps_dev_deleter;
+-- afterwards:  DROP USER ps_dev_deleter;   (and DROP USER ps_dev_loader;)
+```
+
+Checked on ClickHouse 26.8 in the local container: `ALTER DELETE` on the table is the only privilege the delete needs.
+`SELECT` is not needed, so it is not granted (the delete user cannot read patient data); the user cannot INSERT, cannot
+read, cannot delete from any other table, and the loader user is denied both `ALTER TABLE ... DELETE` and the lightweight
+`DELETE FROM` with `ACCESS_DENIED`.
+
+The delete user comes from its own variables, handled like the loader's: never on a command line, never printed, the file
+wins over the variable, and an error names which source was used without showing it. `CH_DELETE_USER` must differ from
+`CH_USER`.
+
+```
+export CH_DELETE_USER=ps_dev_deleter
+export CH_DELETE_PASSWORD_FILE=<path of a file holding the delete user's password>     # or CH_DELETE_PASSWORD
+
+# 1. dry run, no --delete: converts, and prints per event table the window, the host and database, the number of
+#    ClickHouse rows in the window (a count) and the Snowflake rows that would replace them; deletes and loads
+#    nothing; prints the exact command for step 2
+python3 load_snowflake_extract.py --input-dir <extracts> --work-dir <empty dir outside the repo> --overlap replace --from '<from>' --until '<until>'
+
+# 2. only after the counts have been read and confirmed, and after confirming a backup of the dev host exists:
+#    the same command plus --delete (the go-ahead for the whole run, the delete and the load; no --yes)
+python3 load_snowflake_extract.py --work-dir <same dir> --reuse-converted --overlap replace --from '<from>' --until '<until>' --delete
+```
+
+**There is no undo.** Confirm a backup of the target (the dev host) before step 2. `--delete` is the only go-ahead the
+run asks for, so adding it is the decision: read the counts of step 1 first. It also needs the delete user's variables
+in the environment (without them nothing is read or deleted) and cannot be combined with `--dry-run` or
+`--limit-rows`. `--yes` is accepted but not needed in a replace. A window
+with from later than until, or an until in the future (events are still arriving), is refused. A time window deletes
+every tenant's rows in it, not only the tenants in the extract.
+
+What the run does: the preflight, the conversion (so the replacement exists), then per table in the usual order: the
+delete as the delete user, `ALTER TABLE patient_secure.<table> DELETE WHERE metadata_occurredAt >= <from_ms> AND
+metadata_occurredAt <= <until_ms> SETTINGS mutations_sync = 2`; a check as the loader user that nothing is left in the
+window (it stops if any is); the load of the window's rows; the count check and the fingerprint (the difference before
+and after, so older rows kept in the table do not matter; the earliest and latest time are compared only if the table
+was empty before). Before the first delete it checks that the delete user holds `ALTER DELETE` on every table (`CHECK
+GRANT`). Only the six event tables are ever deleted from; the table name comes from a fixed list.
+
+Safeguards: a table whose replacement has no row in the window while ClickHouse has rows there is refused for the whole
+run before anything is deleted (a wrong window or the wrong files), unless `--allow-empty-replacement`. When the rows to
+delete are more than twice the rows that replace them, a warning is printed in the dry run and again in the run; the run
+continues only because `--delete` was given after the dry run.
+
+#### When a replace fails
+
+The delete is idempotent, so a failed table is recovered by running the same command again for that table (the delete
+repeats, then the window is loaded again): add `--tables <table> [<next tables>]`, and leave out `--reuse-converted` unless
+the files are still right. Nothing needs an admin, except a missing privilege. If a table is stopped by "rows are still
+inside the window after the delete", wait for the mutation (`SELECT * FROM system.mutations WHERE NOT is_done`) and run the
+command again.
+
+#### Failure recovery in short
+
+- skip: partial rows, marker file; an admin deletes `metadata_occurredAt < <cut>` (or truncates), removes the marker, reruns.
+- replace: run the same command again for the table.
+- the default load: unchanged ("When a load fails").
+
+### Troubleshooting
+
+Every error the driver and the converter raise names what failed and where, and never shows a row value, a
+secret or a checksum: a ClickHouse error is shown as its code, its name and a mask of its text. The driver ends
+with exit status 1 and `ERROR: <message>` on stderr for any refusal or failure, and with status 2 for a wrong
+command line (an unknown option, a value of the wrong type); the converter uses the same two codes. The module
+docstrings of `load_snowflake_extract.py` and `convert_snowflake_extract.py` list the exit codes and where each
+exception is raised. While loading, every line about a table starts `[<position>/<tables>] <table>:`, so the
+terminal always shows which table of how many is in progress and which check it is at.
+
+Quoted messages below are shortened; `<...>` stands for a name, path or count. Never paste a message that quotes a
+row value; the driver does not print one.
+
+**Connecting and logging in**
+
+| Symptom | Likely cause | What to check or do |
+|---|---|---|
+| `set CH_HOST and CH_USER in the environment` | The variables are not exported in this shell. | `export CH_HOST=<host> CH_USER=<user>` in the shell that runs the command. |
+| `set CH_PASSWORD_FILE (a file holding the password) or CH_PASSWORD in the environment` | Neither password source is set. | Export one of them; the file is preferred. |
+| `cannot read CH_PASSWORD_FILE: No such file or directory; fix the path in CH_PASSWORD_FILE, or unset it to use CH_PASSWORD` (the same for `CH_DELETE_PASSWORD_FILE`) | The path is wrong, the file was removed, or you cannot read it. | Check the path and permissions of the file named by the variable. Do not print the file. |
+| `CH_PASSWORD is set as well and is ignored: CH_PASSWORD_FILE wins`, then `AUTHENTICATION_FAILED` | A stale `CH_PASSWORD_FILE` from an earlier session holds an old password and silently beats the corrected `CH_PASSWORD`. The file always wins. | `unset CH_PASSWORD_FILE` (or point it at the new file), then rerun. `env \| grep -c CH_PASSWORD_FILE` tells you whether it is set without showing it. |
+| `ClickHouse error 516 (AUTHENTICATION_FAILED); message shape ...` | The password is wrong or was rotated, the user does not exist (or was dropped after an earlier load), or the user's `VALID UNTIL` has passed. | Ask an admin to check the user exists and has not expired. Check which password source won (see the row above). The password is never shown, so compare through the admin, not the log. |
+| `connection to <host> failed: [Errno 104] Connection reset by peer (the request may or may not have been applied)` | The server's IP allowlist does not include the address you connect from (a managed server resets or drops other addresses), or a VPN or proxy is in the way. | Ask an admin whether your current public address is on the allowlist. Try from the network that has access. |
+| `connection to <host> failed: [SSL: UNEXPECTED_EOF_WHILE_READING]` (or another `SSL` or `TLS` reason) | A network path that interrupts the TLS handshake, a proxy that inspects TLS, or plain HTTP spoken to an HTTPS port or the reverse. | Check `--port` (8443 is HTTPS) and that you did not give `--no-secure` for an HTTPS server. Try another network. The shared loader already allows legacy renegotiation. |
+| `no answer from <host> within 120s (the request may or may not have been applied)` | The server dropped the packets (an allowlist that drops instead of resetting), the network is down, or a query ran longer than the request timeout. | Check the allowlist and the network first. After a timeout in the middle of a load, do not rerun: count the table's rows and follow "When a load fails". The delete connection waits up to an hour. |
+| `unexpected answer to SELECT version(), currentUser(); is CH_HOST a ClickHouse server and --port its HTTP(S) port?` | The host answered, but not like ClickHouse: a proxy, a login page, or the wrong port. | Check `CH_HOST` and `--port`. |
+| `table patient_secure.<table> does not exist; apply the migrations first (see Prerequisites ...)` | The Bronze migrations are not applied on this server. | An admin applies them; see Prerequisites. |
+| `user <user> cannot SELECT from patient_secure.<table>; an admin must grant INSERT, SELECT on it` | The loader user lacks the grant on that table. | Compare the user's grants with the list in Prerequisites. |
+| `the user cannot run the fingerprint query on patient_secure.<table>; an admin must grant SELECT on the table` (`ACCESS_DENIED` on the aggregate query) | The user can count the rows but not read the columns the fingerprint needs (a column-level grant, or `INSERT` without `SELECT`). A dry run finds this. | The admin grants `SELECT` on the whole table. |
+| `cannot read the row count of ...`, `cannot read the fingerprint of ...`, `unexpected answer to the fingerprint query ...`, `unexpected answer to the earliest-event query ...` | The server refused or answered oddly; the text after the colon is the ClickHouse error code and name. | Look the code up in the ClickHouse error list. For `unexpected answer ...` check the target is the Bronze table the message names. |
+
+**Options and settings (nothing was read or sent)**
+
+| Symptom | Likely cause | What to check or do |
+|---|---|---|
+| `--input-dir is required unless --reuse-converted is given` | A run that converts has no extract directory. | Give `--input-dir`, or `--reuse-converted` with the `--work-dir` of an earlier conversion. |
+| `usage: ...` and exit status 2, or `--password` unknown | An option does not exist. The driver deliberately has no password option. | Read `--help`. Put the password in `CH_PASSWORD_FILE`. |
+| `--from must look like 'YYYY-MM-DD HH:MM:SS' (UTC)`, `--until must look like ...`, `... is not a real date and time`, `--from is later than --until` | The window text has another shape (a `T`, a fraction, a date only), is impossible, or is reversed. The message never repeats your text. | Write whole-second timestamps exactly as `2026-11-01 00:00:00`. |
+| `--delete is only for --overlap replace` (also `--allow-empty-replacement`) | A replace-only flag was given with `--overlap skip` or with no overlap. | Add `--overlap replace`, or remove the flag. |
+| `--overlap replace needs both --from and --until` | A replace window has an open end. | Give both. |
+| `--until is in the future; ...` | Events are still arriving in that window, so a delete would remove rows the extract cannot hold. | Use an `--until` that has passed, normally the exporter's. |
+| `--delete cannot be combined with --dry-run or --limit-rows` | A dry run and a trial never delete. | Leave those flags out of the delete run. |
+| `set CH_DELETE_USER in the environment ...`, `CH_DELETE_USER is the same as CH_USER ...`, or `set CH_DELETE_PASSWORD_FILE ...` | `--delete` was given without a configured delete user, or the delete user is the loader user. The loader user must never hold delete rights. Nothing was read or deleted. | Export the delete user and its password file; they must differ from the loader's. |
+| `--overlap replace deletes only from [...]; [...] would be converted as well` | A table outside the six event tables is selected (for example `--include photo_events`). | Leave it out with `--exclude`, or name the event tables in `--tables`. |
+| `--tables names [...], which are not converted; converted: [...]` | A name is misspelled, or the table is off by default. | Use a name from the list, or add `--include <name>` for an off-by-default table. |
+
+**Converting**
+
+| Symptom | Likely cause | What to check or do |
+|---|---|---|
+| `the conversion failed (see its message above); nothing was loaded` | The converter stopped. Its own `ERROR: ...` line is just above. | Read that line. The cases below are the usual ones. Nothing needs cleaning. |
+| `<path> not found; the extract directory lacks <source>.csv (use --exclude <source> to skip it)` | The extract directory does not hold a file the run needs. | Check `--input-dir`, or exclude the table. |
+| `<source>: required column <COLUMN> is missing from the header; re-export the extract with that column` | The extract was exported with another column set. | Re-export it. |
+| `<source> row <n>: <column> -> Bronze <name> (<Type>): <reason>; value shape ...` | One cell cannot be converted. The shape is a mask (`a` for letters, `9` for digits). | Open the source file at that row and column on a trusted machine; do not paste the value. |
+| `<source> row <n>: OCCURRED_AT is not an ISO timestamp, value shape ...` | The event time cannot be read, so the window cannot decide whether to keep the row. | Fix or re-export that row. |
+| `<source>: the file is not valid UTF-8 near byte <n>` or `not parseable as CSV after row <n>` | The file was damaged, truncated or exported in another encoding. | Re-export it. |
+| `<path> is empty (no header row); re-export it` | A zero-byte file, often an interrupted export. | Re-export it. |
+| `unknown table name(s) [...]` | A misspelled `--include` or `--exclude` name. | Use a name from the list in the message. |
+| `--output-dir is inside the repository; ...` (exit status 2) | The converted files hold real patient data and must stay outside git. | Use a directory outside the repository. |
+| `cannot read the cuts file <path>: ...`, `the cut for <table> must be a string like ...` | A hand-written cuts file is malformed. The driver writes a correct one itself. | Fix the file, or let the driver derive the cuts. |
+
+**The plan and refusals (nothing was loaded)**
+
+| Symptom | Likely cause | What to check or do |
+|---|---|---|
+| `<table> (<n> rows) ... already hold rows. Loading again would duplicate them ...` | A table already holds rows: from an earlier complete load, or a load that failed partway. | If an earlier load failed, an admin truncates it first (see "When a load fails"). Do not reach for `--allow-nonempty`: the loader only appends, so the extract's rows are added on top of the old ones, a rerun of the same files doubles every row, and the check only compares the gain, so it cannot tell a duplicate from a new row. Use `--overlap skip` or `replace` when the overlap is the reason. |
+| `locations (<n> rows) already holds rows. It has no event time, so the window does not apply ...` | Locations cannot be windowed, so loading it again duplicates it. | `--exclude locations`, or `--tables` with the event tables. |
+| `<table> (<n> rows inside the window) already holds rows in the window it would receive ...` | A window load found live rows in the window. | Use `--overlap skip` (keep ClickHouse's rows) or `replace` (delete them first). |
+| `this sends real patient data to the server above. Read the plan, then rerun with --yes ...` | `--yes` is missing. This is the normal stop after the plan. | Read the plan, then add `--yes` (and `--reuse-converted` to skip converting again). |
+| `<table>: the extract holds no row in the window to replace what ClickHouse has there ... Nothing was deleted.` | A wrong window or the wrong files: the replace would only delete. | Check `--from`, `--until` and `--input-dir`. If deleting without a replacement is really meant, add `--allow-empty-replacement`. |
+| `WARNING: <table>: <n> rows would be deleted but only <m> replace them (more than 2x)` | The window is wider than the extract covers, or the files are small. Only a warning. | Check the window and the files before `--delete`. |
+| `<dir>/skip-load-in-progress.json exists: an earlier skip load did not finish ...` | The marker the failed skip load left (see "skip" above). | An admin cleans the table as the earlier message said; then delete the marker file and run again. |
+
+**Reusing converted files (`--reuse-converted`)**
+
+| Symptom | Likely cause | What to check or do |
+|---|---|---|
+| `cannot read <dir>/conversion-report.json: ...; convert first (leave out --reuse-converted)` | The work directory has no report, or it is damaged. | Use the `--work-dir` of the conversion, or convert again. |
+| `the converted files in <dir> were made for <window>, not the requested window (...)` or `... for an event-time window or with skip cuts; give the same --from, --until and --overlap` | A stale or different report: the files were made for another window or mode. | Give the same options as the conversion, or convert again. |
+| `<file> was converted with a skip cut; convert again ... or use --overlap skip` | Files made for skip, reused for another mode. | Convert again. |
+| `<table>: it was empty when the files were converted and holds rows now; the converted rows may duplicate them` | Rows arrived after the conversion. | Convert again. |
+| `<table>: the earliest event in ClickHouse is now older than the cut the conversion used (<time>) ...` | Rows arrived or were loaded since, so the recorded cut is stale. | Convert again. |
+| `<file> has no fingerprint in the conversion report` or `the fingerprint of <file> ... is unreadable` | The report is from an older converter. | Convert again. |
+| `<dir> holds converted files that this conversion did not write ([...]); ...` | A file from an earlier run is in the work directory and the loader would load it. | Use an empty `--work-dir`. |
+| `[...] were selected but the conversion wrote no file for them` | The reused or new conversion does not hold a table the run needs. | Check `--include`, `--exclude` and `--tables`. |
+
+**Deleting and loading (a table may be partly changed; the message says what to do)**
+
+| Symptom | Likely cause | What to check or do |
+|---|---|---|
+| `the delete user <user> lacks ALTER DELETE on patient_secure.<table>` or `may not ALTER DELETE` | The grant is missing. The check runs before the first delete, so nothing was deleted. | An admin grants `ALTER DELETE` on the table to the delete user. |
+| `the delete on patient_secure.<table> failed: ...` | The server rejected the delete or the connection dropped. A delete is a background mutation, so a timeout does not say whether it ran. | Run the same command again for the table; the delete can be repeated. If it timed out, look at `SELECT * FROM system.mutations WHERE NOT is_done`. |
+| `<table>: <n> rows are still inside the window after the delete. Stopped; nothing was loaded for this table.` | The delete did not finish or did not remove everything. Loading now would duplicate what is left. | Wait for the mutation (`system.mutations`), then run the same command again for the table. |
+| `loading <table> failed partway: ...` | The loader stopped: network, permission, or a parse error in the converted file. The table may hold some rows. | Follow the advice in the message: in the default and skip modes an admin cleans the table first, in replace mode the same command heals it. |
+| `<table>: the conversion wrote <n> rows but patient_secure.<table> gained <m> ...` | A count mismatch: rows are missing or extra. Causes: an interrupted load, a stale or edited file in the work directory, or another process writing to the same table while it loaded. | Do not rerun blindly. Follow the advice in the message. A table that held rows before must not be truncated: an admin decides which rows to delete. |
+| `<table>: the row count matched but the fingerprint of the loaded rows differs from the source files in: event ids` | The loaded event ids are not those of the files: an altered or duplicated row offset by a missing one, or a different file. | Do not rerun. Find the cause (a stale or edited file, a changed extract, a converter bug) before cleaning and loading again. |
+| `... differs ... in: tenant ids` (or `location ids`) | The tenant ids (or location ids) of the loaded rows differ from the files. | Same as above. |
+| `... differs ... in: times` | The sum of the event times, in whole seconds, differs: a time shifted, or read in another time zone. | Same as above. |
+| `... differs ... in: earliest time` / `latest time` | The extremes differ. Compared only when the table was empty before the load, so a single wrong time shows here and in `times`. | Same as above. |
+
+What the fingerprint can and cannot tell you is in "The fingerprint check". A matching fingerprint is strong evidence, not proof, and says nothing about the other columns.
+
 ### Expected row counts
 
 The plan printout (and `<work-dir>/conversion-report.json`) lists, per file, rows read, filtered and written. Rows written
@@ -161,7 +402,7 @@ Load the Snowflake extracts in <extract dir> into patient_secure on $CH_HOST, fo
 "Loading the Snowflake extracts into Bronze" of README.md in this directory. The connection is in CH_HOST, CH_USER and
 CH_PASSWORD_FILE (or CH_PASSWORD); use load_snowflake_extract.py. Run the --dry-run preflight first and tell me the
 result. Then convert, read the plan back to me (tables, file sizes, rows to load, rows already there) and wait for
-my explicit go before running anything with --yes. Load table by table and verify the counts. Report counts only.
+my explicit go before running anything with --yes or --delete. Load table by table and verify the counts. Report counts only.
 ```
 
 Rules the assistant follows:
@@ -171,11 +412,18 @@ Rules the assistant follows:
 - Run the `--dry-run` preflight first. Read the plan back and get the colleague's explicit go before any `--yes`.
 - Load one table at a time and check each count against the conversion. At the first error or mismatch stop, report
   the message, and do not rerun: the table is partially loaded and an admin must TRUNCATE it (see "When a load fails").
-- Do not use `--allow-nonempty` or `--include consent_saves` unless the colleague asks for it explicitly. Consent saves
-  is excluded by default; it holds names and emails.
+- Do not use `--allow-nonempty`, `--allow-empty-replacement` or `--include consent_saves` unless the colleague asks for it
+  explicitly. Consent saves is excluded by default; it holds names and emails.
+- Never run a delete (`--overlap replace --delete`) without the colleague's explicit go given after reading back the
+  dry-run counts (per table: rows in ClickHouse in the window and the rows that replace them) and the window. Run the
+  dry run first, add `--delete` only to the command the dry run printed, and use the delete user's variables only for
+  that run. Ask the colleague to confirm the backup. `--delete` is the go-ahead for the whole run, so the colleague's
+  go comes before it, not after.
+- Never put a password anywhere: not in a command line, a file in the repository, a script, a commit, a message or the
+  conversation, for the loader user or the delete user. Only the environment (or a password file outside the repository).
 - Do not commit anything, and keep the work directory outside the repository.
-- At the end, report the final counts and remind the colleague to `DROP USER ps_dev_loader` (the admin) and to delete
-  the converted files in the work directory.
+- At the end, report the final counts and remind the colleague to `DROP USER ps_dev_loader` (and `ps_dev_deleter` after a
+  replace; the admin) and to delete the converted files in the work directory.
 
 ### Known limits
 
