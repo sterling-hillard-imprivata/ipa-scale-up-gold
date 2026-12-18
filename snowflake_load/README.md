@@ -96,7 +96,7 @@ cd snowflake_load
 export CH_HOST=<host>  CH_USER=ps_dev_loader
 export CH_PASSWORD_FILE=<path of a file holding the password>      # or CH_PASSWORD; never on a command line
 
-# 1. preflight, a 1,000-row trial conversion, a parse of the trial files; sends nothing
+# 1. preflight (tables, grants, schema check), a 1,000-row trial conversion, a parse of the trial files; sends nothing
 python3 load_snowflake_extract.py --input-dir <extracts> --dry-run
 
 # 2. convert everything, print the plan (tables, files, MB, rows to load, rows already there), stop
@@ -110,6 +110,16 @@ Order: locations, patient_audit_events, activity_events, data_import_events, fac
 configuration_audit_events, hl7_outbound_events. After each table the driver compares `SELECT count()` with the
 rows the conversion wrote, then the fingerprint (below), and stops at the first mismatch or error. A table that already has rows is refused
 (a rerun would load each row twice) unless `--allow-nonempty`. `--yes` is required for any insert.
+
+**Schema check.** The preflight (every mode, `--dry-run` included, and before any conversion) also reads the columns
+of each target table as the loader user (`system.columns`, the same statement `dump_bronze_schema.py` uses) and
+compares them with `bronze_schema.json`, the file the converter writes against. A column the file has that the host
+lacks, or has with another type, stops the run with exit status 1 before anything is converted or inserted. A column
+only the host has is a one-line warning: the converter does not write it. Prints `schema check: <n> tables match
+bronze_schema.json` when it passes. Loader users need nothing beyond `INSERT, SELECT` for it.
+
+When a migration changes a Bronze table, regenerate `bronze_schema.json` with `dump_bronze_schema.py` and commit it
+with the migration. The check then tells an operator when a host and this checkout disagree, in either direction.
 The password comes from the environment only; the driver has no password option. Each line about a table starts
 `[<position>/<tables>] <table>:` (for example `[4/7] activity_events: deleting 1,234,567 rows in the window as <user>`),
 and shows counts and names only.
@@ -365,6 +375,10 @@ row value; the driver does not print one.
 | `table patient_secure.<table> does not exist; apply the migrations first (see Prerequisites ...)` | The Bronze migrations are not applied on this server. | An admin applies them; see Prerequisites. |
 | `user <user> cannot SELECT from patient_secure.<table>; an admin must grant INSERT, SELECT on it` | The loader user lacks the grant on that table. | Compare the user's grants with the list in Prerequisites. |
 | `the user cannot run the fingerprint query on patient_secure.<table>; an admin must grant SELECT on the table` (`ACCESS_DENIED` on the aggregate query) | The user can count the rows but not read the columns the fingerprint needs (a column-level grant, or `INSERT` without `SELECT`). A dry run finds this. | The admin grants `SELECT` on the whole table. |
+| `the server's tables do not match bronze_schema.json ... patient_secure.<table> (<n> column(s)): <column>: server missing, file <type>; ...; and <m> more ... Nothing was converted or loaded.` | The host's table lacks a column this checkout writes, or holds it with another type: the host was built from older or different migrations than this checkout. The message lists up to 10 columns per table with the host's type and the file's type. | An admin applies the migrations of this repository's checkout to the host. If this checkout is older than the host, regenerate the schema with `dump_bronze_schema.py` from the host's migrations and convert again. |
+| `WARNING: patient_secure.<table> has <n> column(s) bronze_schema.json does not know (<up to 5 names>)` | The host is newer than this checkout (a migration added columns). Not an error: the converter does not write them and they take their defaults. | Nothing to do for the load. Pull the newer migrations and regenerate `bronze_schema.json` when the converter should write them. |
+| `user <user> cannot read the columns of patient_secure.<table> from system.columns ...; ask an admin to grant SHOW COLUMNS (or SELECT, which includes it) on patient_secure.<table>` | The server lists a table's columns only to a user with some access to it; this user has none that covers the table's columns. | An admin grants `SHOW COLUMNS` (or `SELECT`) on the table to the loader user. |
+| `bronze_schema.json has no entry for patient_secure.<table>` or `cannot read .../bronze_schema.json` | The schema file is stale (a table was added) or damaged. | Regenerate it with `dump_bronze_schema.py`, or restore it from git. |
 | `cannot read the row count of ...`, `cannot read the fingerprint of ...`, `unexpected answer to the fingerprint query ...`, `unexpected answer to the earliest-event query ...` | The server refused or answered oddly; the text after the colon is the ClickHouse error code and name. | Look the code up in the ClickHouse error list. For `unexpected answer ...` check the target is the Bronze table the message names. |
 
 **Options and settings (nothing was read or sent)**

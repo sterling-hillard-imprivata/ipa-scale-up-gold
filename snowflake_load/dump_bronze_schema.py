@@ -27,16 +27,30 @@ BRONZE_TABLES = ["patient_audit_events", "activity_events", "data_import_events"
 IDV_TABLE = "idv_proofing_events_silver_mv"
 
 
+DATABASE = "patient_secure"
+IDV_DATABASE = "icp_idv"
+
+
+def columns_sql(database: str, table: str) -> str:
+    """The statement that reads one table's columns in table order. The load driver runs the same text on the
+    host it loads into and compares the answer with this script's output, so the two must never differ."""
+    return (f"SELECT name, type FROM system.columns WHERE database = '{database}' AND table = '{table}' "
+            "ORDER BY position FORMAT TSVRaw")
+
+
+def parse_columns(text: str) -> list:
+    """[{"name", "type"}] in the order of the rows of columns_sql's answer. The type is ClickHouse's own text,
+    kept exactly as it is (no normalisation): the converter serializes values by it."""
+    columns = []
+    for line in text.splitlines():
+        name, type_ = line.split("\t")
+        columns.append({"name": name, "type": type_})
+    return columns
+
+
 def dump(ch) -> dict:
-    names = ", ".join(f"'{t}'" for t in BRONZE_TABLES)
-    rows = ch.query(
-        f"SELECT table, name, type FROM system.columns WHERE "
-        f"(database = 'patient_secure' AND table IN ({names})) "
-        f"OR (database = 'icp_idv' AND table = '{IDV_TABLE}') ORDER BY table, position FORMAT TSVRaw")
-    schema = {t: [] for t in BRONZE_TABLES + [IDV_TABLE]}
-    for line in rows.splitlines():
-        table, name, type_ = line.split("\t")
-        schema[table].append({"name": name, "type": type_})
+    schema = {t: parse_columns(ch.query(columns_sql(DATABASE, t))) for t in BRONZE_TABLES}
+    schema[IDV_TABLE] = parse_columns(ch.query(columns_sql(IDV_DATABASE, IDV_TABLE)))
     empty = [t for t, cols in schema.items() if not cols]
     if empty:
         raise RuntimeError(f"no columns found in patient_secure for {empty}; were the migrations applied?")
