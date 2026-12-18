@@ -57,14 +57,13 @@
    "bronze_table": "patient_audit_events",
    "variant": "ConsentSaved",
    "prefix": "consentSaved_",
-   "default": false,
+   "default": true,
    "names": [
     "consent_saves"
    ],
    "column_aliases": {
     "consentSaved_version": "CONSENT_VERSION"
-   },
-   "off_reason": "holds first names, last names and emails of patients"
+   }
   },
   {
    "source": "activity_pre_enroll_identifications",
@@ -112,8 +111,7 @@
    "bronze_table": "activity_events",
    "variant": "PreDemographicsUpdateVerification",
    "prefix": "preDemographicsUpdateVerification_",
-   "default": false,
-   "off_reason": "is read by no view"
+   "default": true
   },
   {
    "source": "data_import_processing_result",
@@ -145,8 +143,7 @@
    "bronze_table": "face_biometric_events",
    "variant": "Identification",
    "prefix": "identification_",
-   "default": false,
-   "off_reason": "is read by no view"
+   "default": true
   },
   {
    "source": "face_biometric_verifications",
@@ -154,8 +151,7 @@
    "bronze_table": "face_biometric_events",
    "variant": "Verification",
    "prefix": "verification_",
-   "default": false,
-   "off_reason": "is read by no view"
+   "default": true
   },
   {
    "source": "face_biometric_paravision_face_analyze_results",
@@ -163,9 +159,8 @@
    "bronze_table": "face_biometric_events",
    "variant": "AnalysisResult",
    "prefix": "analysisResult_",
-   "default": false,
-   "off_reason": "is read by no view",
-   "action_type": "ParavisionFaceAnalyzeResult",
+   "default": true,
+   "also_action_types": ["ParavisionFaceAnalyzeResult"],
    "column_aliases": {
     "analysisResult_livenessProbability": "LIVENESS",
     "analysisResult_realnessProbability": "REALNESS"
@@ -204,8 +199,8 @@
    "bronze_table": "photo_events",
    "variant": "PhotoAdded",
    "prefix": "photoAdded_",
-   "default": false,
-   "off_reason": "is read by no view"
+   "default": true,
+   "also_action_types": ["UpdateEnrollmentPhoto"]
   }
  ],
  "locations": {

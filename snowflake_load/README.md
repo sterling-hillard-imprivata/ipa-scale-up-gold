@@ -11,7 +11,7 @@ it drives lives in `../common/load_clickhouse.py`. Synthetic data generation is 
 hand for each table. It writes one `<table>.csv` per table (the table name lower-cased, with underscores, for example
 `activity_demographic_identifications.csv`), which is what the converter below reads. The table list and each table's
 Snowflake schema come from `snowflake_extract_mapping.json`, the file the converter uses, so the two cannot drift apart:
-the default is the 16 tables the converter converts by default; `--include <name>` / `--exclude <name>` work as in the
+the default is the 22 tables the converter converts by default; `--include <name>` / `--exclude <name>` work as in the
 converter (`--idv` adds `id_proofing_inquiries`). Authentication is the `snow` CLI's own (it may open a browser for
 SSO); the script never handles a password or token. Install and configure `snow` first.
 
@@ -28,8 +28,8 @@ python3 export_snowflake_extracts.py --connection <snow connection> --database <
 # cut every event table at the same moment (UTC), so the files are one consistent snapshot
 python3 export_snowflake_extracts.py --connection <snow connection> --database <Snowflake database> --output-dir <dir> --until '2026-11-17 09:00:00'
 
-# tables that are off by default, and keep going after a failed table
-python3 export_snowflake_extracts.py --connection <snow connection> --database <Snowflake database> --output-dir <dir> --include consent_saves --keep-going
+# leave a table out, and keep going after a failed table
+python3 export_snowflake_extracts.py --connection <snow connection> --database <Snowflake database> --output-dir <dir> --exclude consent_saves --keep-going
 ```
 
 For `PS_DB_INTEGRATION` the command it runs per table is
@@ -380,7 +380,7 @@ row value; the driver does not print one.
 | `--delete cannot be combined with --dry-run or --limit-rows` | A dry run and a trial never delete. | Leave those flags out of the delete run. |
 | `set CH_DELETE_USER in the environment ...`, `CH_DELETE_USER is the same as CH_USER ...`, or `set CH_DELETE_PASSWORD_FILE ...` | `--delete` was given without a configured delete user, or the delete user is the loader user. The loader user must never hold delete rights. Nothing was read or deleted. | Export the delete user and its password file; they must differ from the loader's. |
 | `--overlap replace deletes only from [...]; [...] would be converted as well` | A table outside the six event tables is selected (for example `--include photo_events`). | Leave it out with `--exclude`, or name the event tables in `--tables`. |
-| `--tables names [...], which are not converted; converted: [...]` | A name is misspelled, or the table is off by default. | Use a name from the list, or add `--include <name>` for an off-by-default table. |
+| `--tables names [...], which are not converted; converted: [...]` | A name is misspelled, or the table is not in the default list (every table in the mapping is on today). | Use a name from the list, or add `--include <name>` if a table has been switched off in the mapping. |
 
 **Converting**
 
@@ -476,8 +476,9 @@ Rules the assistant follows:
 - Run the `--dry-run` preflight first. Read the plan back and get the colleague's explicit go before any `--yes`.
 - Load one table at a time and check each count against the conversion. At the first error or mismatch stop, report
   the message, and do not rerun: the table is partially loaded and an admin must TRUNCATE it (see "When a load fails").
-- Do not use `--allow-nonempty`, `--allow-empty-replacement` or `--include consent_saves` unless the colleague asks for it
-  explicitly. Consent saves is excluded by default; it holds names and emails.
+- Do not use `--allow-nonempty`, or `--allow-empty-replacement` unless the colleague asks for it
+  explicitly. Consent saves is loaded by default like every other table; it holds names and emails, so it is real
+  patient data to handle as the rest is.
 - Never run a delete (`--overlap replace --delete`) without the colleague's explicit go given after reading back the
   dry-run counts (per table: rows in ClickHouse in the window and the rows that replace them) and the window. Run the
   dry run first, add `--delete` only to the command the dry run printed, and use the delete user's variables only for
