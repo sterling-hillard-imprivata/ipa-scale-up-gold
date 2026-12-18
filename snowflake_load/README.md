@@ -125,6 +125,16 @@ them: pre-demographics-update verifications, face identifications, verifications
 converted. `--idv` converts `id_proofing_inquiries` into `icp_idv.idv_proofing_events_silver_mv` rows, which the
 driver does not load (the table is owned by the IDV pipeline).
 
+A row whose `ACTION_TYPE` is another variant than its file's (in the dev extract, a few configuration events
+routed into the patient updates table) cannot be loaded into any Bronze variant. It is skipped, never converted,
+counted in the report as `rows_other_variant` with a breakdown by `<action type>/<event name>`, and named in a
+`WARNING` after the converter's table and under the driver's plan, so whoever maintains the Snowflake table can
+be told. The order of the per-row tests is: the variant check, then the `custom-settings` rule, then the event-time
+window; each row is counted in exactly one of written, other variant, filtered, outside the window. If more than 1%
+of a file's rows are skipped this way the conversion fails instead (the extract looks wrong), and a row with an
+empty `ACTION_TYPE` is always an error. Values keep their leading and trailing spaces through the conversion and the
+load.
+
 ### The fingerprint check
 
 The count cannot see a column that was converted wrongly, rows that were mangled or truncated, or a duplicated row
@@ -380,6 +390,9 @@ row value; the driver does not print one.
 | `<path> not found; the extract directory lacks <source>.csv (use --exclude <source> to skip it)` | The extract directory does not hold a file the run needs. | Check `--input-dir`, or exclude the table. |
 | `<source>: required column <COLUMN> is missing from the header; re-export the extract with that column` | The extract was exported with another column set. | Re-export it. |
 | `<source> row <n>: <column> -> Bronze <name> (<Type>): <reason>; value shape ...` | One cell cannot be converted. The shape is a mask (`a` for letters, `9` for digits). | Open the source file at that row and column on a trusted machine; do not paste the value. |
+| `WARNING: rows skipped because their ACTION_TYPE is not the variant of the file ...` followed by `<file>: <n> rows skipped: <action type>/<event name>=<count>` | Rows of another kind sit in this Snowflake table (the labels say which). They are not converted, loaded or counted, and nothing else is affected. | Tell whoever maintains the Snowflake table. Nothing needs cleaning. |
+| `<source>: <n> of <m> rows have an ACTION_TYPE other than '<variant>' (...), more than the 1% allowed. The extract looks wrong ...` | A large share of the file is not this table's kind of row: the wrong table, a bad export or a routing fault. No file was written for it. | Check the Snowflake table and the export before converting again. |
+| `<source> row <n>: ACTION_TYPE is empty, so the row cannot be assigned to a variant` | The row cannot be classified, so it is neither converted nor skipped. | Fix or re-export that row. |
 | `<source> row <n>: OCCURRED_AT is not an ISO timestamp, value shape ...` | The event time cannot be read, so the window cannot decide whether to keep the row. | Fix or re-export that row. |
 | `<source>: the file is not valid UTF-8 near byte <n>` or `not parseable as CSV after row <n>` | The file was damaged, truncated or exported in another encoding. | Re-export it. |
 | `<path> is empty (no header row); re-export it` | A zero-byte file, often an interrupted export. | Re-export it. |
@@ -433,6 +446,8 @@ What the fingerprint can and cannot tell you is in "The fingerprint check". A ma
 The plan printout (and `<work-dir>/conversion-report.json`) lists, per file, rows read, filtered and written. Rows written
 per Bronze table is what `SELECT count() FROM patient_secure.<table>` must return after the load of an empty table;
 the driver checks this. `rows_filtered` is nonzero only for `configuration_audit` (rows other than `custom-settings`).
+Rows skipped as another variant (`rows_other_variant`, see "What is converted") are not in the counts and not in the
+fingerprint.
 Silver views dedup and filter by action type, so their counts are slightly lower than Bronze (a trial of 2,000
 rows per table gave 9,999 of 10,000 in `patient_audit_events_silver` and 1,924 of 2,000 in `configuration_settings_silver`).
 

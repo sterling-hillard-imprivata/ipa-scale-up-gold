@@ -15,7 +15,7 @@ ClickHouse Cloud example (HTTP interface, port 8443):
     python3 load_clickhouse.py \\
         --host abc123.us-east-1.aws.clickhouse.cloud \\
         --port 8443 \\
-        --user sterling_loader \\
+        --user my_loader \\
         --password <password> \\
         --database patient_secure
 """
@@ -195,6 +195,12 @@ def load_file(filepath: str, batch_inserts: int, conn: Connection, database: str
 
 # --- csv.gz files ------------------------------------------------------------------------
 
+# Sent with every CSV insert. ClickHouse trims the whitespace around an unquoted CSV field unless told not
+# to, and the converter writes a field unquoted when it needs no quoting, so a value such as " lead" would
+# be stored as "lead". With the trim off the value is kept exactly as written.
+CSV_INSERT_SETTINGS = {"input_format_csv_trim_whitespaces": "0"}
+
+
 def _send_csv_chunk(conn: Connection, query: str, header: list, rows: list) -> None:
     """Gzip a batch of CSV rows in memory and POST it to ClickHouse."""
     buf = io.BytesIO()
@@ -202,7 +208,7 @@ def _send_csv_chunk(conn: Connection, query: str, header: list, rows: list) -> N
         tw = io.TextIOWrapper(gz, encoding="utf-8", newline="")
         csv.writer(tw).writerows([header] + rows)
         tw.detach()
-    conn.post(urllib.parse.urlencode({"query": query}), buf.getvalue(),
+    conn.post(urllib.parse.urlencode({"query": query, **CSV_INSERT_SETTINGS}), buf.getvalue(),
               extra_headers={"Content-Encoding": "gzip"})
 
 

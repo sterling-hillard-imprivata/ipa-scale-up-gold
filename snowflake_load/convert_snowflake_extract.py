@@ -20,6 +20,12 @@ compared at millisecond precision. A cuts file gives, per Bronze table, an exclu
 strictly before this time"); the load driver derives it from the rows ClickHouse already holds. Rows outside
 are counted in the report (rows_outside_window) and not written; the window and cuts used are recorded in it.
 
+A row whose ACTION_TYPE is another variant than its file's (configuration events routed into the patient
+updates table, for example) cannot be loaded into any Bronze variant. It is skipped, counted in the report
+(rows_other_variant, with a breakdown by action type and event name) and named in a WARNING after the
+table, so the owner of the Snowflake table can be told. If more than 1% of a file's rows are skipped this
+way the file fails instead (the extract looks wrong). A row with an empty ACTION_TYPE is always an error.
+
 The extracts and the converted files hold real patient data. Keep both out of the repository (the
 default output directory is outside it) and never print a value: every message below names columns
 and shows a value only as a mask (letters a, digits 9).
@@ -34,8 +40,8 @@ main() -> _convert_all():
     5. print_report           prints the table of counts and writes <output-dir>/conversion-report.json
 convert_file(task), once per source file (this is where the rows are read and written):
     a. read the header, build the column plan (build_event_plan / build_locations_plan) from it
-    b. convert_rows / convert_idv_rows: per row, apply the configuration filter, the event-time window and
-       the cut, add the raw event id, tenant id and event time to the fingerprint, serialize every column
+    b. convert_rows / convert_idv_rows: per row, apply the variant check, the configuration filter, the
+       event-time window and the cut, add the raw event id, tenant id and event time to the fingerprint, serialize every column
     c. write to a temporary file and rename it over the final name only after the last row, so a failure
        never leaves a half-written file under a name the loader would pick up
 The report entry of each file (counts, window, cut, fingerprint) is what the driver checks the load against.
@@ -98,6 +104,12 @@ GZIP_COMPRESSION_LEVEL = 3               # speed over size: the files are loaded
 PROGRESS_EVERY_ROWS = 1_000_000          # a long file prints a line to stderr this often
 DEFAULT_MASK_LIMIT_CHARS = 40
 MAX_HOUR, MAX_MINUTE, MAX_SECOND = 23, 59, 59    # a leap second (60) is not a valid event time here
+# A file may skip rows of another variant (configuration events routed into a patient table, say), but not
+# many: above this share of its rows the extract itself looks wrong and the conversion stops.
+MAX_OTHER_VARIANT_PERCENT = 1
+MAX_OTHER_VARIANT_LABELS = 20            # distinct (action type, event name) labels kept; the rest are pooled
+MAX_LABEL_CHARS = 40
+OTHER_LABELS = "(other labels)"
 
 # Source columns the fingerprint reads, as Bronze names: they are mapped to source column names through
 # the mapping's metadata_sources. The raw text is read before any conversion.
@@ -514,6 +526,8 @@ class FileReport:
         self.source, self.table, self.variant, self.path = source, table, variant, path
         self.rows_read = self.rows_filtered = self.rows_written = 0
         self.rows_outside_window = 0  # rows dropped by --from/--until or a cut (not the configuration filter)
+        self.rows_other_variant = 0   # rows skipped because their ACTION_TYPE is another variant than the file's
+        self.other_variant_breakdown = {}   # "<action type>/<event name>" label -> rows skipped
         self.window = None            # {"from": ..., "until": ...} (each None when open); None for no window or locations
         self.cut_before = None        # the cut applied to this table, 'YYYY-MM-DD HH:MM:SS.mmm', else None
         self.stopped_at_limit = False
@@ -631,13 +645,18 @@ def convert_rows(plan: Plan, header: list, rows, source_name: str, report: FileR
     raw strings of rules.tally_columns to rules.tally, read before any conversion; dropped rows are not
     counted. rules.event_time = (source column, from_ms, until_ms): a row whose event time in epoch
     milliseconds is below from_ms or above until_ms (None = open, both inclusive) is counted in
-    report.rows_outside_window and dropped. Stops after `limit` rows written (a trial)."""
+    report.rows_outside_window and dropped. Stops after `limit` rows written (a trial).
+
+    Every row is counted in exactly one of: written, other variant, filtered, outside the window. The tests
+    run in that order: the variant check first (a row of another variant is not this file's whatever its
+    other columns say), then the configuration row filter (custom-settings rule), then the event-time window."""
     width = len(header)
     notes = report.defaulted_tuple_elements
     populated = [0] * len(plan.columns)
     json_indexes = sorted(plan.json_indexes)
     filter_index = header.index(rules.row_filter["column"]) if rules.row_filter else None
     action_index = header.index("ACTION_TYPE") if rules.expected_action else None
+    event_name_index = header.index("EVENT_NAME") if rules.expected_action and "EVENT_NAME" in header else None
     decode_indexes = [header.index(c) for c in rules.decode_columns if c in header]
     tally_indexes = [header.index(c) for c in rules.tally_columns]
     time_index, from_ms, until_ms = (None, None, None)
@@ -647,12 +666,16 @@ def convert_rows(plan: Plan, header: list, rows, source_name: str, report: FileR
         report.rows_read += 1
         if len(row) != width:
             raise ConversionError(f"{source_name} row {report.rows_read}: {len(row)} fields, header has {width}")
+        if action_index is not None and row[action_index] != rules.expected_action:
+            if not row[action_index]:
+                raise ConversionError(f"{source_name} row {report.rows_read}: ACTION_TYPE is empty, so the row "
+                                      "cannot be assigned to a variant")
+            _count_other_variant(report, row[action_index],
+                                 row[event_name_index] if event_name_index is not None else "")
+            continue
         if filter_index is not None and row[filter_index] != rules.row_filter["equals"]:
             report.rows_filtered += 1
             continue
-        if action_index is not None and row[action_index] != rules.expected_action:
-            raise ConversionError(f"{source_name} row {report.rows_read}: ACTION_TYPE has shape "
-                                  f"{mask(row[action_index])}, expected the variant's {rules.expected_action!r}")
         if time_index is not None and _is_outside(_event_time_ms(row[time_index], source_name, report.rows_read),
                                                   from_ms, until_ms):
             report.rows_outside_window += 1
@@ -677,6 +700,53 @@ def convert_rows(plan: Plan, header: list, rows, source_name: str, report: FileR
             break
     report.never_populated = [plan.columns[position][0] for position, count in enumerate(populated)
                               if count == 0 and report.rows_written]
+
+
+def _label_text(text: str) -> str:
+    """A short categorical label from an ACTION_TYPE or EVENT_NAME cell: whitespace as underscores, cut to
+    MAX_LABEL_CHARS. These columns hold event categories, not patient data, so the text may be shown."""
+    return re.sub(r"\s+", "_", text.strip())[:MAX_LABEL_CHARS] or "(empty)"
+
+
+def _count_other_variant(report: FileReport, action_type: str, event_name: str) -> None:
+    """Count one row skipped for carrying another variant's ACTION_TYPE, under its (action type, event name) label.
+    Past MAX_OTHER_VARIANT_LABELS distinct labels the new ones are pooled so the report stays small."""
+    report.rows_other_variant += 1
+    label = f"{_label_text(action_type)}/{_label_text(event_name)}"
+    breakdown = report.other_variant_breakdown
+    if label not in breakdown and len(breakdown) >= MAX_OTHER_VARIANT_LABELS:
+        label = OTHER_LABELS
+    breakdown[label] = breakdown.get(label, 0) + 1
+
+
+def format_breakdown(breakdown: dict) -> str:
+    """'label=count label=count' with the biggest first."""
+    return " ".join(f"{label}={count:,}" for label, count in sorted(breakdown.items(), key=lambda item: (-item[1], item[0])))
+
+
+def other_variant_warning_lines(reports: list) -> list:
+    """The WARNING block for the files that skipped rows of another variant: [] when none did. Read from
+    report entries (the printed report, or a conversion-report.json reused by the load driver)."""
+    skipped = [report for report in _by_file_name(reports) if report.get("rows_other_variant")]
+    if not skipped:
+        return []
+    lines = ["WARNING: rows skipped because their ACTION_TYPE is not the variant of the file they are in. They "
+             "cannot be loaded into Bronze and are not in the counts. Tell whoever maintains the Snowflake table:"]
+    lines += [f"  {os.path.basename(report['path'])}: {report['rows_other_variant']:,} rows skipped: "
+              f"{format_breakdown(report.get('other_variant_breakdown', {}))}" for report in skipped]
+    return lines
+
+
+def _check_other_variant_share(report: FileReport, expected_action: str) -> None:
+    """Fail the file when the rows skipped as another variant exceed MAX_OTHER_VARIANT_PERCENT of its rows:
+    a few foreign rows are a known routing quirk, a large share means the extract is wrong."""
+    if report.rows_other_variant * 100 <= report.rows_read * MAX_OTHER_VARIANT_PERCENT:
+        return
+    raise ConversionError(
+        f"{report.source}: {report.rows_other_variant:,} of {report.rows_read:,} rows have an ACTION_TYPE other "
+        f"than {expected_action!r} ({format_breakdown(report.other_variant_breakdown)}), more than the "
+        f"{MAX_OTHER_VARIANT_PERCENT}% allowed. The extract looks wrong: check the Snowflake table before "
+        "converting; no file was written for it")
 
 
 def convert_idv_rows(header: list, rows, source_name: str, schema: dict, idv_entry: dict, report: FileReport,
@@ -833,6 +903,8 @@ def convert_file(task: dict) -> dict:
             reader = csv.reader(source_file)
             stream = _STREAM_BUILDERS[task["kind"]](task, _read_header(reader, path), reader, report)
             _write_rows(out, stream, report, source_name)
+            if task["kind"] == "event":
+                _check_other_variant_share(report, task["entry"].get("action_type", task["entry"]["variant"]))
         os.replace(temp_path, final_path)
         report.fingerprint = stream.tally.as_dict() if stream.tally is not None else None
     except BaseException as error:
@@ -994,11 +1066,14 @@ def _by_file_name(reports: list) -> list:
 
 def _print_counts_table(reports: list, windowed: bool) -> None:
     outside_header = f" {'outside':>10}" if windowed else ""
-    print(f"{'file':<62} {'read':>12} {'filtered':>10}{outside_header} {'written':>12} {'seconds':>8}")
+    skipped = any(report.get("rows_other_variant") for report in reports)
+    skipped_header = f" {'skipped':>8}" if skipped else ""
+    print(f"{'file':<62} {'read':>12} {'filtered':>10}{outside_header}{skipped_header} {'written':>12} {'seconds':>8}")
     for report in _by_file_name(reports):
         flag = "  (stopped at --limit-rows)" if report["stopped_at_limit"] else ""
         outside = f" {report.get('rows_outside_window', 0):>10,}" if windowed else ""
-        print(f"{os.path.basename(report['path']):<62} {report['rows_read']:>12,} {report['rows_filtered']:>10,}{outside} "
+        other = f" {report.get('rows_other_variant', 0):>8,}" if skipped else ""
+        print(f"{os.path.basename(report['path']):<62} {report['rows_read']:>12,} {report['rows_filtered']:>10,}{outside}{other} "
               f"{report['rows_written']:>12,} {report['seconds']:>8.1f}{flag}")
 
 
@@ -1031,6 +1106,9 @@ def print_report(reports: list, output_dir: str) -> None:
     _print_counts_table(reports, windowed)
     if windowed:
         _print_window_notes(reports)
+    warning = other_variant_warning_lines(reports)
+    if warning:
+        print("\n" + "\n".join(warning))
     print()
     _print_column_notes(reports)
     report_path = os.path.join(output_dir, REPORT_FILE_NAME)
