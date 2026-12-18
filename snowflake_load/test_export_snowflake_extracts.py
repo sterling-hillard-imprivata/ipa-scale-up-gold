@@ -167,7 +167,7 @@ class TestTableList(Base):
     def test_default_list_is_the_converters_default_on_list(self):
         m = mapping()
         expected = {e["source"] for e in m["entries"] if e["default"]} | {m["locations"]["source"]}
-        self.assertEqual(len(expected), 16)
+        self.assertEqual(len(expected), 22)
         jobs = exp.build_jobs(m, [], [], False)
         self.assertEqual({j.name for j in jobs}, expected)
         converted = {e["source"] for k, e in conv.select_tasks(m, [], [], False)}
@@ -189,21 +189,21 @@ class TestTableList(Base):
         with self.assertRaises(conv.ConversionError):
             exp.build_jobs(m, ["no_such_table"], [], False)
 
-    def test_full_default_run_exports_sixteen_files_and_prints_the_next_step(self):
+    def test_full_default_run_exports_twenty_two_files_and_prints_the_next_step(self):
         code, out, _ = self.run_main()
         self.assertEqual(code, 0)
-        self.assertEqual(len(self.files()), 16)
+        self.assertEqual(len(self.files()), 22)
         self.assertIn("python3 convert_snowflake_extract.py --input-dir " + self.out, out)
         self.assertNotIn("--exclude", out.split("Next step")[1])
 
-    def test_next_step_names_includes_excludes_and_idv(self):
+    def test_next_step_names_excludes_and_idv(self):
         m = mapping()
-        jobs = exp.build_jobs(m, ["consent_saves"], ["locations"], True)
+        jobs = exp.build_jobs(m, [], ["locations", "consent_saves"], True)
         args = mock.Mock(output_dir="/data/x y")
         cmd = exp.next_step_command(args, jobs, m)
         self.assertIn("--input-dir '/data/x y'", cmd)
-        self.assertIn("--include patient_audit_consent_saves", cmd)
-        self.assertIn("--exclude locations", cmd)
+        self.assertNotIn("--include", cmd)
+        self.assertIn("--exclude locations patient_audit_consent_saves", cmd)
         self.assertTrue(cmd.endswith("--idv"))
 
 
@@ -343,7 +343,7 @@ class TestKeepGoing(Base):
         self.set_stub(fail="PATIENT_AUDIT_CREATIONS")
         code, out, err = self.run_main("--keep-going")
         self.assertEqual(code, 1)
-        self.assertEqual(len(self.files()), 15)
+        self.assertEqual(len(self.files()), 21)
         self.assertNotIn("patient_audit_creations.csv", self.files())
         self.assertIn("1 table(s) failed", err)
         self.assertIn("FAILED", out)
