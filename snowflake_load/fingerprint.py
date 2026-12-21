@@ -141,7 +141,7 @@ def sum_of(fingerprints) -> "Fingerprint":
 # time before 1970 the other way from whole_seconds above.
 _SECONDS = "toInt64(floor(metadata_occurredAt / 1000))"
 EVENT_QUERY = ("SELECT count(), sum(CRC32(metadata_eventId)), sum(CRC32(metadata_tenantId)), "
-               f"sum({_SECONDS}), min({_SECONDS}), max({_SECONDS}) FROM patient_secure.{{table}}")
+               f"sum({_SECONDS}), min({_SECONDS}), max({_SECONDS}) FROM patient_secure.{{table}}{{where}}")
 LOCATIONS_QUERY = "SELECT count(), sum(CRC32(tenant_id)), sum(CRC32(id)) FROM patient_secure.{table}"
 LOCATIONS_TABLE = "locations"
 
@@ -150,9 +150,27 @@ def kind_of_table(table: str) -> str:
     return LOCATIONS_KIND if table == LOCATIONS_TABLE else EVENT_KIND
 
 
-def query_for(table: str) -> str:
-    """The aggregate query for `table`. The table name is only ever a Bronze table the driver selected."""
-    return (LOCATIONS_QUERY if table == LOCATIONS_TABLE else EVENT_QUERY).format(table=table)
+def query_for(table: str, upto_ms=None) -> str:
+    """The aggregate query for `table`. The table name is only ever a Bronze table the driver selected.
+    With `upto_ms` (an int, epoch milliseconds) an event table is read only up to that event time, inclusive,
+    so rows that arrive later (a live sink writing during a load) are not part of the answer. locations has no
+    event time and is never bounded."""
+    if table == LOCATIONS_TABLE:
+        return LOCATIONS_QUERY.format(table=table)
+    where = ""
+    if upto_ms is not None:
+        where = f" WHERE metadata_occurredAt <= {int(upto_ms)}"
+    return EVENT_QUERY.format(table=table, where=where)
+
+
+def upper_bound_ms(expected: Fingerprint):
+    """The last millisecond of the newest whole second among the rows the converter wrote, or None when it
+    wrote no event row (and for locations). Counting a table only up to here leaves out events that are newer
+    than every converted row."""
+    latest = expected.values.get("seconds_max")
+    if latest is None:
+        return None
+    return (latest + 1) * 1000 - 1
 
 
 def parse_clickhouse_row(table: str, text: str) -> Fingerprint:

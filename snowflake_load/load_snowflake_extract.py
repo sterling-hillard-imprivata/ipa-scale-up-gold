@@ -255,8 +255,12 @@ def _query(conn, sql: str) -> str:
         raise DriverError(_error_summary(str(error))) from None
 
 
-def _count_rows(conn, table: str) -> int:
-    return int(_query(conn, f"SELECT count() FROM {DATABASE}.{table}"))
+def _count_rows(conn, table: str, upto_ms: Optional[int] = None) -> int:
+    """The table's row count; with `upto_ms` only the rows whose event time is at or before it (event tables)."""
+    where = ""
+    if upto_ms is not None:
+        where = f" WHERE metadata_occurredAt <= {int(upto_ms)}"
+    return int(_query(conn, f"SELECT count() FROM {DATABASE}.{table}{where}"))
 
 
 def preflight(conn, tables) -> dict:
@@ -363,10 +367,11 @@ def check_schema(conn, tables) -> None:
     print(f"schema check: {len(tables)} tables match bronze_schema.json")
 
 
-def table_fingerprint(conn, table: str) -> "fingerprint.Fingerprint":
-    """The fingerprint of what the table holds now. One scan of the table; needs only SELECT."""
+def table_fingerprint(conn, table: str, upto_ms: Optional[int] = None) -> "fingerprint.Fingerprint":
+    """The fingerprint of what the table holds now (up to event time `upto_ms` when given). One scan of the
+    table; needs only SELECT."""
     try:
-        text = conn.query(fingerprint.query_for(table), DATABASE)
+        text = conn.query(fingerprint.query_for(table, upto_ms), DATABASE)
     except RuntimeError as error:
         text = str(error)
         if _matches(text, CLICKHOUSE_ACCESS_DENIED):
@@ -562,6 +567,9 @@ def check_options(args, now_ms: Optional[int] = None) -> Window:
     """Check the overlap options before anything is read or connected. Returns the window. `now_ms` is a
     parameter so a test can fix the clock."""
     window = Window(args.from_ts, args.until)
+    if args.checks_up_to_extract_end and (args.overlap or window.from_text or window.until_text):
+        raise DriverError("--checks-up-to-extract-end is only for a plain load; leave out --overlap, --from "
+                          "and --until")
     if args.overlap != OVERLAP_REPLACE:
         _refuse_replace_only_flags(args)
         return window
@@ -913,20 +921,24 @@ def _count_mismatch_advice(table: str, rows_before: int) -> str:
             f"--tables {table}.")
 
 
-def _check_row_count(conn, table: str, label: str, expected: int, rows_before: int, recovery: Optional[str]) -> None:
-    after = _count_rows(conn, table)
+def _check_row_count(conn, table: str, label: str, expected: int, rows_before: int, recovery: Optional[str],
+                     upto_ms: Optional[int] = None) -> None:
+    after = _count_rows(conn, table, upto_ms)
     loaded = after - rows_before
     if loaded != expected:
+        bound = ""
+        if upto_ms is not None:
+            bound = f" (counted up to event time {converter.format_ms(upto_ms)})"
         raise DriverError(
             f"{table}: the conversion wrote {expected:,} rows but {DATABASE}.{table} gained {loaded:,} "
-            f"(was {rows_before:,}, now {after:,}). Stopped; nothing after this table was loaded. " +
+            f"(was {rows_before:,}, now {after:,}){bound}. Stopped; nothing after this table was loaded. " +
             (recovery or _count_mismatch_advice(table, rows_before)))
     print(f"{label}: count checked: {DATABASE}.{table} gained {loaded:,} rows, as converted")
 
 
 def _check_fingerprint(conn, table: str, label: str, expected_fp, fingerprint_before, rows_before: int,
-                       recovery: Optional[str]) -> None:
-    wrong = fingerprint.differences(expected_fp, fingerprint_before, table_fingerprint(conn, table))
+                       recovery: Optional[str], upto_ms: Optional[int] = None) -> None:
+    wrong = fingerprint.differences(expected_fp, fingerprint_before, table_fingerprint(conn, table, upto_ms))
     if wrong:
         names = ", ".join(fingerprint.LABELS[key] for key in wrong)
         if rows_before and not recovery:
@@ -946,16 +958,23 @@ def _check_fingerprint(conn, table: str, label: str, expected_fp, fingerprint_be
 
 
 def load_table(settings: dict, conn, work_dir: str, table: str, label: str, expected: int, rows_before: int,
-               expected_fp, recovery: Optional[str] = None) -> float:
+               expected_fp, recovery: Optional[str] = None, upto_ms: Optional[int] = None) -> float:
     """Load one table and check its row count, then its fingerprint. Needs the converted files of `table` in
     `work_dir` and `rows_before`, the table's row count just before this load (after a delete, in replace
     mode). Returns the seconds taken. Raises DriverError at the first problem and never loads another table.
-    `recovery` replaces the clean-up advice of the failure messages (the overlap modes have their own)."""
+    `recovery` replaces the clean-up advice of the failure messages (the overlap modes have their own).
+    `upto_ms` (--checks-up-to-extract-end) limits both checks to events at or before that event time, so rows a
+    live sink writes during the load are not counted as the loader's; `rows_before` is then counted again here
+    with the same limit."""
     started = time.monotonic()
-    fingerprint_before = table_fingerprint(conn, table)
+    if upto_ms is not None:
+        rows_before = _count_rows(conn, table, upto_ms)
+        print(f"{label}: the checks count events up to {converter.format_ms(upto_ms)}, the newest among the "
+              "converted rows; newer rows (a live sink) are left out")
+    fingerprint_before = table_fingerprint(conn, table, upto_ms)
     _insert_table(settings, work_dir, table, label, expected, recovery)
-    _check_row_count(conn, table, label, expected, rows_before, recovery)
-    _check_fingerprint(conn, table, label, expected_fp, fingerprint_before, rows_before, recovery)
+    _check_row_count(conn, table, label, expected, rows_before, recovery, upto_ms)
+    _check_fingerprint(conn, table, label, expected_fp, fingerprint_before, rows_before, recovery, upto_ms)
     return time.monotonic() - started
 
 
@@ -1219,8 +1238,11 @@ def run_plain(args, settings: dict, conn) -> Optional[tuple]:
         results = []
         for position, table in enumerate(tables, 1):
             print(f"\n== {table}")
+            upto_ms = None
+            if args.checks_up_to_extract_end and table != LOCATIONS:
+                upto_ms = fingerprint.upper_bound_ms(expected_fp[table])
             seconds = load_table(settings, conn, work_dir, table, _progress_label(position, len(tables), table),
-                                 expected[table], rows_now[table], expected_fp[table])
+                                 expected[table], rows_now[table], expected_fp[table], upto_ms=upto_ms)
             results.append((table, expected[table], seconds))
     return results, work_dir
 
@@ -1277,6 +1299,10 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="preflight, a trial conversion and a parse of the converted files; sends nothing")
     ap.add_argument("--allow-nonempty", action="store_true",
                     help="load into a table that already has rows (a rerun would duplicate them)")
+    ap.add_argument("--checks-up-to-extract-end", action="store_true",
+                    help="count rows and compute the fingerprint only up to the newest event time among the converted "
+                         "rows, so rows a live Kafka sink writes while the load runs do not fail the checks "
+                         "(plain load only)")
     ap.add_argument("--reuse-converted", action="store_true",
                     help="load the files already in --work-dir, with the counts of its conversion-report.json")
     ap.add_argument("--port", type=int, default=DEFAULT_HTTPS_PORT, help=f"ClickHouse HTTPS port (default {DEFAULT_HTTPS_PORT})")
