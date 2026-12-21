@@ -794,14 +794,19 @@ class TestSelection(Workspace):
     def test_default_list(self):
         self.assertEqual(set(self.sources()), {e["source"] for e in MAPPING["entries"] if e["default"]} | {"locations"})
 
-    def test_these_tables_are_off_by_default(self):
-        off = set(self.sources(include=[e["source"] for e in MAPPING["entries"]])) - set(self.sources())
-        self.assertEqual(off, {"patient_audit_consent_saves", "activity_pre_demographics_update_verifications",
-                               "face_biometric_identifications", "face_biometric_verifications",
-                               "face_biometric_paravision_face_analyze_results", "face_biometric_photos"})
-        defaults = set(self.sources())
-        for source in off:
-            self.assertNotIn(source, defaults)
+    def test_every_table_in_the_mapping_is_on_by_default(self):
+        """All 21 event files and locations are converted without --include; the ones no view reads are
+        still Bronze tables, so they are loaded too (the consent saves, the face identifications and
+        verifications, the analysis results, the photos and the pre-demographics verifications)."""
+        self.assertEqual(set(self.sources()), {e["source"] for e in MAPPING["entries"]} | {"locations"})
+        self.assertEqual(len(self.sources()), 22)
+        for source in ["patient_audit_consent_saves", "activity_pre_demographics_update_verifications",
+                       "face_biometric_identifications", "face_biometric_verifications",
+                       "face_biometric_paravision_face_analyze_results", "face_biometric_photos"]:
+            self.assertIn(source, self.sources())
+
+    def test_exclude_leaves_a_default_table_out(self):
+        self.assertNotIn("patient_audit_consent_saves", self.sources(exclude=["consent_saves"]))
 
     def test_default_tables_cover_the_ones_the_views_read(self):
         defaults = set(self.sources())
@@ -832,7 +837,7 @@ class TestSelection(Workspace):
         with self.assertRaisesRegex(ConversionError, "unknown table name"):
             conv.select_tasks(MAPPING, ["consent_save"], [], False)
 
-    def test_no_data_file_for_consent_saves_unless_asked_and_the_warning(self):
+    def test_consent_saves_are_converted_by_default_and_left_out_with_exclude(self):
         write_fixture_extracts(self.input_dir)
         write_csv(self.input_dir, "patient_audit_consent_saves", META_HEADER + [
             "CONSENT_ID", "FIRST_NAME", "LAST_NAME", "EMAIL", "REQUIRED", "GRANTED", "CONSENT_VERSION", "CREATED_BY",
@@ -840,15 +845,15 @@ class TestSelection(Workspace):
             {**meta("ConsentSaved", "PatientAudit", 20), "FIRST_NAME": "Fakefirst", "LAST_NAME": "Fakelast",
              "EMAIL": "fake@example.invalid", "REQUIRED": "True", "GRANTED": "False", "CONSENT_VERSION": "v1",
              "CREATED_TIMESTAMP": "2025-03-04T05:06:07"}])
-        _, err = self.run_main(*exclude_unfixtured_args())
+        without_consent = [s for s in exclude_unfixtured_sources() if s != "patient_audit_consent_saves"]
+        _, err = self.run_main("--exclude", *without_consent)
         self.assertEqual(err, "")
-        self.assertFalse(os.path.exists(self.out("patient_audit_events__ConsentSaved.csv.gz")))
-        _, err = self.run_main(*exclude_unfixtured_args(), "--include", "consent_saves")
-        self.assertIn("WARNING", err)
-        self.assertIn("first names, last names and emails", err)
         _, rows = read_output(self.out("patient_audit_events__ConsentSaved.csv.gz"))
         self.assertEqual((rows[0]["consentSaved_version"], rows[0]["consentSaved_required"],
                           rows[0]["consentSaved_granted"]), ("v1", "1", "0"))
+        os.remove(self.out("patient_audit_events__ConsentSaved.csv.gz"))
+        self.run_main("--exclude", *without_consent, "consent_saves")
+        self.assertFalse(os.path.exists(self.out("patient_audit_events__ConsentSaved.csv.gz")))
 
     def test_a_missing_extract_is_an_error_that_names_the_way_out(self):
         write_fixture_extracts(self.input_dir)
@@ -1123,6 +1128,59 @@ class TestRoundTrip(Workspace):
                      "concat('[', dataImportProcessingResult_detail, ']')) FROM patient_secure.data_import_events "
                      "ORDER BY metadata_eventId")
         self.assertEqual(got, [["[" + detail + "]"], ["NULL"]])
+
+
+# ---- files that hold two action types of one variant ------------------------------------------------
+
+class TestAlsoActionTypes(Workspace):
+    """Paravision analysis results arrive under two action types and photo rows under two: both are kept, each
+    row keeps the ACTION_TYPE it carries, and a third action type is still skipped and counted."""
+
+    PARAVISION_HEADER = META_HEADER + ["QUALITY", "LIVENESS", "REALNESS"]
+    PHOTO_HEADER = META_HEADER + ["PATIENT_ID", "PHOTO_ID", "CREATED_BY", "CREATED_TIMESTAMP"]
+
+    def convert_only(self, source, header, rows):
+        write_csv(self.input_dir, source, header, rows)
+        others = [e["source"] for e in MAPPING["entries"] if e["source"] != source]
+        self.run_main("--include", source, "--exclude", *others, "locations")
+        table = next(e for e in MAPPING["entries"] if e["source"] == source)
+        name = f"{table['bronze_table']}__{table['variant']}.csv.gz"
+        _, written = read_output(self.out(name))
+        with open(self.out("conversion-report.json"), encoding="utf-8") as f:
+            report = {os.path.basename(r["path"]): r for r in json.load(f)}[name]
+        return written, report
+
+    def test_paravision_rows_of_both_shapes_are_written_with_their_own_action_type(self):
+        rows = ([meta("AnalysisResult", "FaceBiometric", n, QUALITY="0.5", LIVENESS="0.9", REALNESS="0.8") for n in range(1, 8)]
+                + [meta("ParavisionFaceAnalyzeResult", "FaceBiometric", n, QUALITY="0.5", LIVENESS="0.9", REALNESS="0.8")
+                   for n in range(8, 10)])
+        written, report = self.convert_only("face_biometric_paravision_face_analyze_results", self.PARAVISION_HEADER, rows)
+        self.assertEqual((report["rows_read"], report["rows_written"], report["rows_other_variant"]), (9, 9, 0))
+        self.assertEqual(sorted({r["metadata_actionType"] for r in written}),
+                         ["AnalysisResult", "ParavisionFaceAnalyzeResult"])
+        self.assertEqual({r["analysisResult_livenessProbability"] for r in written}, {"0.9"})
+
+    def test_photo_rows_with_the_enrollment_update_action_type_are_written(self):
+        rows = ([meta("PhotoAdded", "PhotoAdded", n, PATIENT_ID=fake_id(7000 + n), PHOTO_ID=fake_id(8000 + n)) for n in range(1, 9)]
+                + [meta("UpdateEnrollmentPhoto", "PhotoAdded", 9, PATIENT_ID=fake_id(7009), PHOTO_ID=fake_id(8009))])
+        written, report = self.convert_only("face_biometric_photos", self.PHOTO_HEADER, rows)
+        self.assertEqual((report["rows_written"], report["rows_other_variant"]), (9, 0))
+        self.assertEqual(sum(r["metadata_actionType"] == "UpdateEnrollmentPhoto" for r in written), 1)
+
+    def test_an_unlisted_action_type_is_still_skipped_and_counted(self):
+        rows = ([meta("AnalysisResult", "FaceBiometric", n, LIVENESS="0.9") for n in range(1, 301)]
+                + [meta("Identification", "FaceBiometric", 900)])
+        written, report = self.convert_only("face_biometric_paravision_face_analyze_results", self.PARAVISION_HEADER, rows)
+        self.assertEqual((report["rows_written"], report["rows_other_variant"]), (300, 1))
+        self.assertEqual(report["other_variant_breakdown"], {"Identification/FaceBiometric": 1})
+
+    def test_the_share_error_names_every_accepted_action_type(self):
+        rows = [meta("Identification", "FaceBiometric", n) for n in range(1, 11)]
+        write_csv(self.input_dir, "face_biometric_paravision_face_analyze_results", self.PARAVISION_HEADER, rows)
+        others = [e["source"] for e in MAPPING["entries"] if e["source"] != "face_biometric_paravision_face_analyze_results"]
+        message = self.run_main_expecting_exit("--include", "face_biometric_paravision_face_analyze_results",
+                                               "--exclude", *others, "locations")
+        self.assertIn("'AnalysisResult' or 'ParavisionFaceAnalyzeResult'", message)
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ from unittest import mock
 import dump_bronze_schema
 import load_snowflake_extract as driver
 import local_clickhouse
-from test_convert_snowflake_extract import exclude_unfixtured_args, write_fixture_extracts
+from test_convert_snowflake_extract import exclude_unfixtured_sources, write_fixture_extracts
 from test_load_snowflake_extract import (
     EXPECTED, PASSWORD, TABLES, USER, ChildOutput, show_child_output_when_the_conversion_failed,
     silenced_child_programs,
@@ -74,9 +74,12 @@ class TestSchemaCheck(unittest.TestCase):
     def rows_everywhere(self):
         return sum(int(self.ch.query(f"SELECT count() FROM patient_secure.{t}").strip()) for t in TABLES)
 
-    def run_driver(self, *args, env=None):
+    def run_driver(self, *args, env=None, also_convert=()):
+        """also_convert: sources that have no fixture file but must still be selected (the schema check runs
+        before any file is read, so the file is not needed)."""
         argv = ["--input-dir", self.input_dir, "--work-dir", self.work_dir, "--port", str(self.ch.port),
-                "--no-secure", *exclude_unfixtured_args(), *args]
+                "--no-secure", "--exclude", *[s for s in exclude_unfixtured_sources() if s not in also_convert],
+                *args]
         out, err = io.StringIO(), io.StringIO()
         message = None
         with silenced_child_programs() as self.child_output, \
@@ -134,7 +137,7 @@ class TestSchemaCheck(unittest.TestCase):
         dropped = [c["name"] for c in driver._read_schema_file()["photo_events"]][-12:]
         for name in reversed(dropped):
             self.drop_column("photo_events", name)
-        message, _, _ = self.run_driver("--yes", "--include", "photo_events", "--dry-run")
+        message, _, _ = self.run_driver("--yes", "--dry-run", also_convert=["face_biometric_photos"])
         self.assertIn("patient_secure.photo_events (12 column(s))", message)
         self.assertIn("; and 2 more", message)
         self.assertEqual(message.count("server missing"), 10)

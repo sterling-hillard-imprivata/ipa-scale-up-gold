@@ -7,7 +7,7 @@ drift apart. The files this writes are what convert_snowflake_extract.py takes a
 
     python3 export_snowflake_extracts.py --connection <snow connection> --database <database> --output-dir <dir>
     python3 export_snowflake_extracts.py ... --until '2026-11-17 09:00:00'     # every event table cut at one moment
-    python3 export_snowflake_extracts.py ... --include consent_saves           # tables that are off by default
+    python3 export_snowflake_extracts.py ... --exclude consent_saves           # leave a table out
 
 Authentication is the snow CLI's own (it may open a browser); this script never handles a password or token.
 
