@@ -116,6 +116,20 @@ class TestUnits(unittest.TestCase):
         with self.assertRaises(ValueError):
             fp.parse_clickhouse_row("locations", "2\t10\n")
 
+    def test_the_query_can_be_bounded_by_event_time_but_locations_never_is(self):
+        self.assertNotIn("WHERE", fp.query_for("activity_events"))
+        self.assertTrue(fp.query_for("activity_events", 1234).endswith("WHERE metadata_occurredAt <= 1234"))
+        self.assertNotIn("WHERE", fp.query_for("locations", 1234))
+
+    def test_the_upper_bound_is_the_last_millisecond_of_the_newest_second_written(self):
+        written = fp.Fingerprint()
+        self.assertIsNone(fp.upper_bound_ms(written))  # no event row written
+        written.add_event("e1", "t1", "2026-12-14 13:55:00.477")
+        written.add_event("e2", "t1", "2026-12-14 12:12:24.188")
+        newest_second = fp.whole_seconds("2026-12-14 13:55:00")
+        self.assertEqual(fp.upper_bound_ms(written), (newest_second + 1) * 1000 - 1)
+        self.assertIsNone(fp.upper_bound_ms(fp.Fingerprint(fp.LOCATIONS_KIND)))
+
 
 class TestConverterFingerprint(Workspace):
     def setUp(self):

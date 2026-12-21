@@ -15,7 +15,9 @@ import json
 import os
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 import zlib
 
 import convert_snowflake_extract as converter
@@ -540,6 +542,79 @@ class TestEnvironmentAndErrorText(unittest.TestCase):
         shown = driver._error_summary(text)
         self.assertIn("ClickHouse error 27", shown)
         self.assertNotIn("secret-value-123", shown)
+
+
+class LiveSinkConnection:
+    """A stand-in for the ClickHouse connection of a table that already holds 100 rows (all older than the
+    extract) and receives 7 live rows while the loader inserts the 50 rows of the extract: the capped counts see
+    only the loaded rows, the uncapped counts see the live ones too."""
+
+    LOADED = {"count": 50, "event_id_crc_sum": 500, "tenant_crc_sum": 600, "seconds_sum": 7000,
+              "seconds_min": 20, "seconds_max": 80}
+    BEFORE = {"count": 100, "event_id_crc_sum": 1000, "tenant_crc_sum": 2000, "seconds_sum": 5000,
+              "seconds_min": 10, "seconds_max": 90}
+    LIVE = {"count": 7, "event_id_crc_sum": 77, "tenant_crc_sum": 88, "seconds_sum": 99999,
+            "seconds_min": 500, "seconds_max": 600}
+
+    def __init__(self):
+        self.inserted = False
+        self.queries = []
+
+    def _row(self, capped: bool) -> dict:
+        row = dict(self.BEFORE)
+        if self.inserted:
+            for key in ("count", "event_id_crc_sum", "tenant_crc_sum", "seconds_sum"):
+                row[key] += self.LOADED[key]
+                if not capped:
+                    row[key] += self.LIVE[key]
+        return row
+
+    def query(self, sql, database):
+        self.queries.append(sql)
+        row = self._row(capped="metadata_occurredAt <=" in sql)
+        if sql.startswith("SELECT count(), sum("):
+            return "\t".join(str(row[key]) for key in fingerprint.EVENT_KEYS)
+        return str(row["count"])
+
+
+class TestChecksUpToExtractEnd(unittest.TestCase):
+    """--checks-up-to-extract-end: rows a live sink writes while the load runs must not fail the checks."""
+
+    def setUp(self):
+        self.expected_fp = fingerprint.Fingerprint()
+        self.expected_fp.values = dict(LiveSinkConnection.LOADED)
+        self.conn = LiveSinkConnection()
+
+    def _load(self, upto_ms=None):
+        def insert(*_args):
+            self.conn.inserted = True
+        with mock.patch.object(driver, "_insert_table", insert), contextlib.redirect_stdout(io.StringIO()):
+            return driver.load_table({}, self.conn, "unused", "activity_events", "[1/1] activity_events", 50, 100,
+                                     self.expected_fp, upto_ms=upto_ms)
+
+    def test_without_the_bound_live_rows_fail_the_count_check(self):
+        with self.assertRaises(driver.DriverError) as caught:
+            self._load()
+        self.assertIn("gained 57", str(caught.exception))
+
+    def test_with_the_bound_live_rows_are_left_out_of_both_checks(self):
+        self._load(upto_ms=fingerprint.upper_bound_ms(self.expected_fp))  # the count and the fingerprint pass
+        self.assertTrue(all("WHERE metadata_occurredAt <= 80999" in q for q in self.conn.queries), self.conn.queries)
+
+    def test_a_real_difference_below_the_bound_is_still_caught(self):
+        self.expected_fp.values["event_id_crc_sum"] += 1  # the loaded ids no longer match what was converted
+        with self.assertRaises(driver.DriverError) as caught:
+            self._load(upto_ms=fingerprint.upper_bound_ms(self.expected_fp))
+        self.assertIn("event ids", str(caught.exception))
+
+    def test_the_flag_is_refused_with_a_window_or_overlap(self):
+        for overlap, from_ts, until in (("skip", None, None), (None, "2026-01-01 00:00:00", None),
+                                        (None, None, "2026-01-01 00:00:00")):
+            args = types.SimpleNamespace(from_ts=from_ts, until=until, overlap=overlap,
+                                         checks_up_to_extract_end=True)
+            with self.assertRaises(driver.DriverError) as caught:
+                driver.check_options(args)
+            self.assertIn("only for a plain load", str(caught.exception))
 
 
 if __name__ == "__main__":
