@@ -804,7 +804,7 @@ class TestDriverOverlap(unittest.TestCase):
                 driver.delete_window(loader, deleter, table, window, "u")
             with self.assertRaises(driver.DriverError, msg=table):
                 driver.check_delete_grants(deleter, [table])
-        message, _, _ = self.replace("--include", "photo_events")
+        message, _, _ = self.replace(keep=KEPT_SOURCES | {"face_biometric_photos"})
         self.assertIn("--overlap replace deletes only from", message)
 
     def test_replace_refuses_to_start_without_a_distinct_delete_user(self):

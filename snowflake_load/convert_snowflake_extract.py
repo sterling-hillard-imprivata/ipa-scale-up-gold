@@ -11,7 +11,7 @@ source are left out of the header, so ClickHouse fills their defaults.
 
     python3 convert_snowflake_extract.py --input-dir <dir of extracts> --output-dir <dir> [--jobs 4]
     python3 convert_snowflake_extract.py ... --limit-rows 2000        # a trial run
-    python3 convert_snowflake_extract.py ... --include consent_saves  # tables that are off by default
+    python3 convert_snowflake_extract.py ... --exclude consent_saves  # leave a table out
     python3 convert_snowflake_extract.py ... --from '2026-11-01 00:00:00' --until '2026-11-17 09:00:00'
     python3 convert_snowflake_extract.py ... --cuts-file cuts.json   # {"activity_events": "2026-11-10 08:00:00.250"}
 
@@ -546,7 +546,7 @@ class FileReport:
 class RowRules:
     """What decides which rows are kept and what is counted, besides the column plan."""
     row_filter: Optional[dict] = None       # {"column": ..., "equals": ...}: keep only rows where it matches
-    expected_action: Optional[str] = None   # ACTION_TYPE every kept row must carry (the variant's own)
+    expected_actions: tuple = ()            # ACTION_TYPEs a kept row may carry (the variant's own, and any the file also holds)
     decode_columns: tuple = ()              # source columns holding a JSON-encoded string, decoded first
     event_time: Optional[tuple] = None      # (source column, from_ms, until_ms); an end is None when open
     tally: Optional["fingerprint.Fingerprint"] = None
@@ -655,8 +655,8 @@ def convert_rows(plan: Plan, header: list, rows, source_name: str, report: FileR
     populated = [0] * len(plan.columns)
     json_indexes = sorted(plan.json_indexes)
     filter_index = header.index(rules.row_filter["column"]) if rules.row_filter else None
-    action_index = header.index("ACTION_TYPE") if rules.expected_action else None
-    event_name_index = header.index("EVENT_NAME") if rules.expected_action and "EVENT_NAME" in header else None
+    action_index = header.index("ACTION_TYPE") if rules.expected_actions else None
+    event_name_index = header.index("EVENT_NAME") if rules.expected_actions and "EVENT_NAME" in header else None
     decode_indexes = [header.index(c) for c in rules.decode_columns if c in header]
     tally_indexes = [header.index(c) for c in rules.tally_columns]
     time_index, from_ms, until_ms = (None, None, None)
@@ -666,7 +666,7 @@ def convert_rows(plan: Plan, header: list, rows, source_name: str, report: FileR
         report.rows_read += 1
         if len(row) != width:
             raise ConversionError(f"{source_name} row {report.rows_read}: {len(row)} fields, header has {width}")
-        if action_index is not None and row[action_index] != rules.expected_action:
+        if action_index is not None and row[action_index] not in rules.expected_actions:
             if not row[action_index]:
                 raise ConversionError(f"{source_name} row {report.rows_read}: ACTION_TYPE is empty, so the row "
                                       "cannot be assigned to a variant")
@@ -708,6 +708,13 @@ def _label_text(text: str) -> str:
     return re.sub(r"\s+", "_", text.strip())[:MAX_LABEL_CHARS] or "(empty)"
 
 
+def _accepted_actions(entry: dict) -> tuple:
+    """The ACTION_TYPEs a file's rows may carry: the variant's own (or the entry's "action_type" when the file
+    names it differently), then any the entry lists in "also_action_types" for event shapes that share the table
+    (the Paravision analysis results arrive under two names). Each kept row keeps the ACTION_TYPE it carries."""
+    return (entry.get("action_type", entry["variant"]), *entry.get("also_action_types", []))
+
+
 def _count_other_variant(report: FileReport, action_type: str, event_name: str) -> None:
     """Count one row skipped for carrying another variant's ACTION_TYPE, under its (action type, event name) label.
     Past MAX_OTHER_VARIANT_LABELS distinct labels the new ones are pooled so the report stays small."""
@@ -737,14 +744,14 @@ def other_variant_warning_lines(reports: list) -> list:
     return lines
 
 
-def _check_other_variant_share(report: FileReport, expected_action: str) -> None:
+def _check_other_variant_share(report: FileReport, expected_actions: tuple) -> None:
     """Fail the file when the rows skipped as another variant exceed MAX_OTHER_VARIANT_PERCENT of its rows:
     a few foreign rows are a known routing quirk, a large share means the extract is wrong."""
     if report.rows_other_variant * 100 <= report.rows_read * MAX_OTHER_VARIANT_PERCENT:
         return
     raise ConversionError(
         f"{report.source}: {report.rows_other_variant:,} of {report.rows_read:,} rows have an ACTION_TYPE other "
-        f"than {expected_action!r} ({format_breakdown(report.other_variant_breakdown)}), more than the "
+        f"than {' or '.join(map(repr, expected_actions))} ({format_breakdown(report.other_variant_breakdown)}), more than the "
         f"{MAX_OTHER_VARIANT_PERCENT}% allowed. The extract looks wrong: check the Snowflake table before "
         "converting; no file was written for it")
 
@@ -836,7 +843,7 @@ def _event_stream(task: dict, header: list, reader, report: FileReport) -> RowSt
     report.no_source, report.unused_sources = plan.no_source, plan.unused_sources
     source_of = {target: source for source, target in mapping["metadata_sources"].items()}
     tally = fingerprint.Fingerprint(fingerprint.EVENT_KIND)
-    rules = RowRules(row_filter=row_filter, expected_action=entry.get("action_type", entry["variant"]),
+    rules = RowRules(row_filter=row_filter, expected_actions=_accepted_actions(entry),
                      decode_columns=entry.get("json_string_columns", []), tally=tally,
                      tally_columns=[source_of[c] for c in FINGERPRINT_EVENT_COLUMNS],
                      event_time=_event_time_rule(task, source_of[EVENT_TIME_TARGET], report))
@@ -904,7 +911,7 @@ def convert_file(task: dict) -> dict:
             stream = _STREAM_BUILDERS[task["kind"]](task, _read_header(reader, path), reader, report)
             _write_rows(out, stream, report, source_name)
             if task["kind"] == "event":
-                _check_other_variant_share(report, task["entry"].get("action_type", task["entry"]["variant"]))
+                _check_other_variant_share(report, _accepted_actions(task["entry"]))
         os.replace(temp_path, final_path)
         report.fingerprint = stream.tally.as_dict() if stream.tally is not None else None
     except BaseException as error:
