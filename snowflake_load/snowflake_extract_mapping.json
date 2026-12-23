@@ -233,6 +233,27 @@
  "landing_events": {
   "source": "landing_events",
   "snowflake_schema": "LANDING",
-  "table": "EVENTS"
+  "table": "EVENTS",
+  "topics": [
+   "astra-ps-patient-audit-events-v2",
+   "astra-ps-patient-audit-events",
+   "astra-ps-activity-events",
+   "astra-ps-face-biometric-events-v2",
+   "astra-ps-face-biometric-events",
+   "astra-ps-configuration-audit-events",
+   "astra-pa-data-import-events",
+   "astra-ps-outbound-events",
+   "id-proofing-events-v2",
+   "id-proofing-events"
+  ],
+  "columns": {
+   "kafka_topic": "RECORD_METADATA:topic::string",
+   "kafka_partition": "RECORD_METADATA:partition::int",
+   "kafka_offset": "RECORD_METADATA:offset::bigint",
+   "kafka_timestamp": "to_char(to_timestamp_ntz(RECORD_METADATA:CreateTime::bigint, 3), 'YYYY-MM-DD HH24:MI:SS.FF3')",
+   "raw": "to_json(RECORD_CONTENT)"
+  },
+  "created_at_ms": "RECORD_METADATA:CreateTime::bigint",
+  "topic_expression": "RECORD_METADATA:topic::string"
  }
 }

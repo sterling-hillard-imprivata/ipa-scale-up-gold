@@ -50,7 +50,9 @@ if table in listed("STUB_FAIL"):
     sys.exit(1)
 if table in listed("STUB_EMPTY"):
     sys.exit(0)
-if table == "LOCATIONS":
+if table == "EVENTS":
+    header = list(mapping["landing_events"]["columns"])
+elif table == "LOCATIONS":
     header = list(mapping["locations"]["column_sources"].values())
 elif table == "ID_PROOFING_INQUIRIES":
     header = ["TENANT_ID", "INQUIRY_ID", "TEMPLATE_TYPE", "VENDOR_ENVIRONMENT", "COMPLETED_AT", "OCCURRED_AT", "STATUS", "VERIFICATIONS"]
@@ -181,11 +183,16 @@ class TestTableList(Base):
         converted = {e["source"] for k, e in conv.select_tasks(m, [], [], False)}
         self.assertEqual({j.name for j in jobs} - {"landing_events"}, converted)
 
-    def test_landing_events_is_exported_from_landing_schema_without_a_cut_off(self):
+    def test_landing_events_selects_the_raw_events_columns_for_the_gold_view_topics(self):
         code, _, _ = self.run_main("--until", "2026-11-17 09:00:00", *self.only("landing_events"))
         self.assertEqual(code, 0)
         self.assertEqual(self.files(), ["landing_events.csv"])
-        self.assertEqual(self.export_calls()[0][-1], "select * from PS_DB_INTEGRATION.LANDING.EVENTS")
+        query = self.export_calls()[0][-1]
+        self.assertIn(' as "kafka_topic", ', query)
+        self.assertIn('to_json(RECORD_CONTENT) as "raw" from PS_DB_INTEGRATION.LANDING.EVENTS where ', query)
+        self.assertIn("RECORD_METADATA:topic::string in ('astra-ps-patient-audit-events-v2', ", query)
+        self.assertIn(" and RECORD_METADATA:CreateTime::bigint <= 1794906000000", query)   # --until, as Kafka time
+        self.assertNotIn("OCCURRED_AT", query)
 
     def test_landing_events_can_be_excluded_and_is_not_in_the_converter_command(self):
         m = mapping()

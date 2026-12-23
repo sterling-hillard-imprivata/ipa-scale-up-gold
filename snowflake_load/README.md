@@ -12,7 +12,7 @@ hand for each table. It writes one `<table>.csv` per table (the table name lower
 `activity_demographic_identifications.csv`), which is what the converter below reads. The table list and each table's
 Snowflake schema come from `snowflake_extract_mapping.json`, the file the converter uses, so the two cannot drift apart:
 the default is 24 tables (the 22 the converter converts by default, `id_proofing_inquiries` and `landing_events`); `--exclude <name>` leaves tables out (same names as the
-converter) and `--no-idv` skips `id_proofing_inquiries`. `landing_events.csv` is the raw landing table `LANDING.EVENTS` (export only: the converter does not read it; `--exclude landing_events` skips it). Authentication is the `snow` CLI's own (it may open a browser for
+converter) and `--no-idv` skips `id_proofing_inquiries`. `landing_events.csv` holds the rows of `LANDING.EVENTS` for the Kafka topics the gold views read, as the columns of the ClickHouse `patient_secure.raw_events` table (`kafka_topic`, `kafka_partition`, `kafka_offset`, `kafka_timestamp`, `raw`; the topic list is in the mapping). It is export only: the converter does not read it; `--exclude landing_events` skips it. Authentication is the `snow` CLI's own (it may open a browser for
 SSO); the script never handles a password or token. Install and configure `snow` first.
 
 **The files are real patient data** (names, emails, dates of birth, patient ids). They are kept outside the repository
@@ -50,8 +50,8 @@ For `PS_DB_INTEGRATION` the command it runs per table is
   Snowflake returns first, not a representative sample.
 - **Why `--until`.** The tables are exported one after another, which can take hours, while events keep arriving.
   Without `--until` the files are not one snapshot. `--until` adds `where OCCURRED_AT <= '<timestamp>'` to every event
-  table. It is not applied to `locations`, which has no `OCCURRED_AT`, nor to `landing_events`, whose columns have not been
-  confirmed.
+  table. It is not applied to `locations`, which has no `OCCURRED_AT`, and for `landing_events` it cuts on the Kafka
+  `CreateTime` instead.
 - **Safe writes.** Each file is written under a hidden temporary name and renamed only after `snow` exited 0, the output
   parses as CSV and its header has the columns the converter reads. A failed or empty export leaves no file. The run
   stops at the first failed table unless `--keep-going`; the exit code is non-zero if any table failed.
