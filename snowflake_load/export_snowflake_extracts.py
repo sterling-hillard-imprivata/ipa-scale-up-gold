@@ -64,9 +64,11 @@ class Job:
         self.name = entry["source"]           # also the file base name
         self.schema = entry["snowflake_schema"]
         self.extension = "csv"                # set to the --format by main()
+        # The Snowflake table is the upper-cased source name, except landing_events, which reads LANDING.EVENTS.
         self.table = entry["table"] if kind == "landing" else self.name.upper()
-        self.has_occurred_at = kind not in ("locations", "landing")
-        self.entry = entry
+        self.has_occurred_at = kind not in ("locations", "landing")    # these two are not cut by OCCURRED_AT
+        self.entry = entry                    # the landing job reads its topics and columns from here
+        # The columns every exported file must have: the check that the export is the table we asked for.
         if kind == "landing":
             self.expected_columns = list(entry["columns"])
         elif kind == "event":
@@ -84,8 +86,10 @@ class Job:
 def build_jobs(mapping, exclude, with_idv, tables=None):
     """The tables to export, chosen with the converter's own selection (same names, same defaults)."""
     landing = mapping["landing_events"]
+    # --table: exactly the named tables, nothing else.
     if tables:
         return _jobs_for_tables(mapping, set(tables))
+    # Default: the converter's own tables, then the landing table unless --exclude names it.
     # The landing table is export-only: the converter does not know it, so its name never reaches select_tasks.
     chosen = conv.select_tasks(mapping, [], [n for n in exclude if n != landing["source"]], with_idv)
     jobs = [Job(kind, entry, mapping["metadata_sources"]) for kind, entry in chosen]
@@ -98,6 +102,7 @@ def _jobs_for_tables(mapping, tables):
     """Exactly the named tables, in the default order. A name is a table's source, its Bronze table or a short
     name; a typo is an error."""
     entries = mapping["entries"]
+    # The three tables that are not event-table entries, by the name that selects each.
     singles = {mapping["locations"]["source"]: ("locations", mapping["locations"]),
                mapping["idv"]["source"]: ("idv", mapping["idv"]),
                mapping["landing_events"]["source"]: ("landing", mapping["landing_events"])}
@@ -105,6 +110,7 @@ def _jobs_for_tables(mapping, tables):
     unknown = sorted(tables - known)
     if unknown:
         raise conv.ConversionError(f"unknown table name(s) {unknown}; known: {sorted(known)}")
+    # Event tables first, in mapping order, then the single tables.
     chosen = [("event", e) for e in entries if conv._names_of(e) & tables]
     chosen += [pair for name, pair in singles.items() if name in tables]
     return [Job(kind, entry, mapping["metadata_sources"]) for kind, entry in chosen]
@@ -128,17 +134,21 @@ def validate_until(value):
 
 
 def where_clause(job, until):
+    """The ' where ...' filter of a job's export and count queries (or '' when there is none)."""
     if job.kind == "landing":
+        # Landing table: only the topics in the mapping. They go into SQL, so only safe characters are allowed.
         topics = job.entry["topics"]
         if not topics or not all(repo_guard.TOPIC_NAME.fullmatch(t) for t in topics):
             raise ExportError(f"{job.name}: the topic list in the mapping is empty or has an unsafe name")
         topic_list = ", ".join(f"'{t}'" for t in topics)
         conditions = [f"{job.entry['topic_expression']} in ({topic_list})"]
+        # --until cuts on the Kafka time (epoch milliseconds), since this table has no OCCURRED_AT.
         if until:
             until_ms = int(datetime.datetime.strptime(until, "%Y-%m-%d %H:%M:%S")
                            .replace(tzinfo=datetime.timezone.utc).timestamp() * 1000)
             conditions.append(f"{job.entry['created_at_ms']} <= {until_ms}")
         return " where " + " and ".join(conditions)
+    # Event tables: --until cuts on OCCURRED_AT. locations has no event time, so it is never cut.
     return f" where OCCURRED_AT <= '{until}'" if until and job.has_occurred_at else ""
 
 
@@ -159,6 +169,7 @@ def snow_command(args, query, fmt="csv"):
 
 
 def export_query(args, job):
+    """The select that exports a job: its columns, its filter and, for a --limit sample, a row cap."""
     limit = f" limit {args.limit}" if args.limit else ""
     return f"select {select_list(job)} from {table_ref(args, job)}{where_clause(job, args.until)}{limit}"
 
@@ -166,6 +177,7 @@ def export_query(args, job):
 def count_query(args, job):
     """The row count the export should produce; with --limit, the rows the capped select returns."""
     if args.limit:
+        # The same rows the capped export returns: count them through a subquery with the same cap.
         inner = f"select 1 from {table_ref(args, job)}{where_clause(job, args.until)} limit {args.limit}"
         return f"select count(*) from ({inner})"
     return f"select count(*) from {table_ref(args, job)}{where_clause(job, args.until)}"
@@ -185,15 +197,17 @@ def safe_stderr_line(text):
 def _run(command, stdout):
     """Run snow, copying its stdout (bytes) to the open binary file `stdout` without the sign-in banner line
     that snow prints before the data. Returns an object with returncode and stderr (text)."""
-    with tempfile.TemporaryFile() as err:
+    with tempfile.TemporaryFile() as err:          # stderr goes to a file so a full pipe can never block snow
         try:
             proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=err, stdin=subprocess.DEVNULL)
         except FileNotFoundError:
             raise ExportError("the snow CLI was not found on PATH") from None
         with proc.stdout:
+            # The first line may be snow's sign-in message, not data: leave out only exactly that line.
             first = proc.stdout.readline()
             if first.rstrip(b"\r\n") not in SNOW_BANNERS:
                 stdout.write(first)
+            # The rest is the result: copy it through in blocks, never holding the whole export in memory.
             shutil.copyfileobj(proc.stdout, stdout)
         returncode = proc.wait()
         err.seek(0)
@@ -218,13 +232,16 @@ def run_count(args, job):
 def _verify_json(path, job):
     """The row count of a JSON export (a list of row objects); InvalidFile if it is not that or a row lacks a
     column the converter needs. An empty list has no columns to check."""
+    # 1. It must parse as JSON (the whole file is read into memory).
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
     except (ValueError, UnicodeDecodeError) as e:
         raise InvalidFile(f"{job.name}: not parseable as UTF-8 JSON ({type(e).__name__})") from None
+    # 2. It must be what snow writes: a list of row objects.
     if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
         raise InvalidFile(f"{job.name}: the JSON export is not a list of rows")
+    # 3. The first row must have the columns the table is meant to have (an empty list has none to check).
     if data:
         missing = [c for c in job.expected_columns if c not in data[0]]
         if missing:
@@ -364,10 +381,12 @@ def main(argv=None):
             validate_until(args.until)
     except ValueError as e:
         ap.error(str(e))
+    # Options that contradict each other are refused before anything is read or created.
     if args.limit is not None and args.limit < 1:
         ap.error("--limit must be a positive number of rows")
     if args.table and args.exclude:
         ap.error("--table selects exactly the named tables; do not combine it with --exclude")
+    # A sample and a full export never share a directory, so a sample cannot be mistaken for the real files.
     sample_marker = os.path.join(args.output_dir, repo_guard.SAMPLE_MARKER)
     if os.path.isdir(args.output_dir):
         has_csv = any(f.endswith((".csv", ".json")) for f in os.listdir(args.output_dir))
@@ -390,8 +409,10 @@ def main(argv=None):
         print(f"WARNING: {args.output_dir} is readable by other users; the files are 0600 but consider 'chmod 700'.",
               file=sys.stderr)
     args.output_dir = os.path.abspath(args.output_dir)
+    # Every file gets the chosen format's extension.
     for job in jobs:
         job.extension = args.format
+    # A sample run marks its directory and says so on the terminal.
     if args.limit:
         with open(os.path.join(args.output_dir, repo_guard.SAMPLE_MARKER), "w", encoding="utf-8") as marker:
             marker.write(f"Sample: at most {args.limit} rows per table. Not an extract; do not convert or load.\n")

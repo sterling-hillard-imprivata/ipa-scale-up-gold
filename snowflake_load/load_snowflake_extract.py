@@ -1266,8 +1266,8 @@ def run_plain(args, settings: dict, conn) -> Optional[tuple]:
 # with FINAL.
 # ---------------------------------------------------------------------------
 
-RAW_EVENTS = "raw_events"
-RAW_EVENTS_FILE = "landing_events.csv"
+RAW_EVENTS = "raw_events"                     # the ClickHouse table, and the name --tables / --exclude use for it
+RAW_EVENTS_FILE = "landing_events.csv"        # the exporter's file for it, in --input-dir
 RAW_EVENTS_COLUMNS = ["kafka_topic", "kafka_partition", "kafka_offset", "kafka_timestamp", "raw"]
 # What the server's table must have (ingest_ts is filled by its default).
 RAW_EVENTS_TABLE_COLUMNS = frozenset(RAW_EVENTS_COLUMNS) | {"ingest_ts"}
@@ -1276,10 +1276,11 @@ RAW_EVENTS_NAMES = (RAW_EVENTS, "landing_events")      # --exclude takes either
 
 @dataclass
 class RawEventsPlan:
-    path: str
-    per_topic: dict
-    total: int
-    before: dict
+    """What prepare_raw_events learned, and what the load and its checks need afterwards."""
+    path: str           # the exported file
+    per_topic: dict     # rows of the file per topic
+    total: int          # rows of the file
+    before: dict        # rows per topic already in raw_events before the load
 
 
 def read_raw_events_file(path: str) -> tuple:
@@ -1290,13 +1291,16 @@ def read_raw_events_file(path: str) -> tuple:
     try:
         with open(path, newline="", encoding="utf-8") as f:
             reader = csv.reader(f)
+            # The header must be exactly the raw_events columns, in order: the loader inserts by these names.
             if next(reader, None) != RAW_EVENTS_COLUMNS:
                 raise DriverError(f"{name} has the wrong header; expected the columns {RAW_EVENTS_COLUMNS}. Export "
                                   "it with: export_snowflake_extracts.py --table landing_events")
+            # One pass over the file: every row must have all five values and a topic; only the counts are kept.
             for number, row in enumerate(reader, start=2):
                 if len(row) != len(RAW_EVENTS_COLUMNS) or not row[0]:
                     raise DriverError(f"{name} line {number}: expected {len(RAW_EVENTS_COLUMNS)} values and a topic")
                 per_topic[row[0]] += 1
+    # A missing file or bad CSV becomes a DriverError that names the file and never quotes a row.
     except OSError as error:
         raise DriverError(f"cannot read {path}: {error.strerror}") from None
     except (csv.Error, UnicodeDecodeError) as error:
@@ -1305,6 +1309,7 @@ def read_raw_events_file(path: str) -> tuple:
 
 
 def _topic_list(topics) -> str:
+    """The topics as a quoted SQL list. The names come from the file, so only safe characters are allowed."""
     if not all(repo_guard.TOPIC_NAME.fullmatch(topic) for topic in topics):
         raise DriverError(f"{RAW_EVENTS_FILE} holds a topic name with unexpected characters")
     return ", ".join(f"'{topic}'" for topic in topics)
@@ -1314,6 +1319,7 @@ def raw_events_counts(conn, topics) -> dict:
     """Rows per topic in raw_events (FINAL: copies of one offset count once), for the given topics."""
     text = _query(conn, f"SELECT kafka_topic, count() FROM {DATABASE}.{RAW_EVENTS} FINAL "
                         f"WHERE kafka_topic IN ({_topic_list(topics)}) GROUP BY kafka_topic FORMAT TSV")
+    # Each answer line is "<topic><TAB><count>"; a topic with no rows has no line.
     counts = {}
     for line in text.splitlines():
         topic, _, number = line.partition("\t")
@@ -1325,9 +1331,11 @@ def check_raw_events_table(conn) -> None:
     """Raises DriverError unless the server's raw_events has the columns the export loads."""
     names = set(_query(conn, f"SELECT name FROM system.columns WHERE database = '{DATABASE}' "
                              f"AND table = '{RAW_EVENTS}' FORMAT TSV").split())
+    # No columns at all means the table is missing or this user may not look at it.
     if not names:
         raise DriverError(f"{DATABASE}.{RAW_EVENTS} has no columns visible to this user: the table does not exist, "
                           "or the user lacks SHOW COLUMNS (or SELECT) on it")
+    # The table exists but is not the shape the export fills.
     missing = sorted(RAW_EVENTS_TABLE_COLUMNS - names)
     if missing:
         raise DriverError(f"{DATABASE}.{RAW_EVENTS} lacks the column(s) {missing}")
@@ -1350,10 +1358,13 @@ class RawEventsChoice:
 def choose_raw_events(args, window) -> RawEventsChoice:
     """Decide whether this run loads raw_events. `--tables raw_events` asks for it; a run without --tables loads it
     when landing_events.csv is in --input-dir, unless --exclude names it. Changes nothing in `args`."""
+    # Split the raw_events names out of --exclude and --tables: the converter and the Bronze load do not know them.
     excluded = any(name in RAW_EVENTS_NAMES for name in args.exclude)
     exclude = [name for name in args.exclude if name not in RAW_EVENTS_NAMES]
     named = RAW_EVENTS in (args.tables or [])
     tables = [name for name in args.tables if name != RAW_EVENTS] if args.tables else args.tables
+
+    # Asked for by name: load it, unless the options contradict that.
     if named and excluded:
         raise DriverError(f"{RAW_EVENTS} is both in --tables and in --exclude")
     if named and (args.overlap or window.given):
@@ -1362,9 +1373,11 @@ def choose_raw_events(args, window) -> RawEventsChoice:
     if named:
         return RawEventsChoice(True, not tables, tables, exclude)
 
+    # Not asked for: load it by default only when the file is there, nothing excludes it and --tables is not given.
     present = bool(args.input_dir) and os.path.exists(os.path.join(args.input_dir, RAW_EVENTS_FILE))
     if not present or excluded or args.tables:
         return RawEventsChoice(False, False, tables, exclude)
+    # The file is there but this run cannot take it (a window, or a sample directory): say so instead of loading.
     left_out = f"{RAW_EVENTS_FILE} is in {args.input_dir} but is not loaded: "
     if args.overlap or window.given:
         note = left_out + f"{RAW_EVENTS} has no event time, so it cannot be loaded with --overlap, --from or --until. " \
@@ -1378,18 +1391,23 @@ def choose_raw_events(args, window) -> RawEventsChoice:
 
 def prepare_raw_events(args, conn) -> RawEventsPlan:
     """Check the file and the server's table and print the plan. Runs before any conversion. Sends nothing."""
+    # 1. A --limit sample is for trying the pipeline, not for loading, unless --allow-sample says otherwise.
     if _holds_sample(args):
         raise DriverError(f"{args.input_dir} holds a sample ({repo_guard.SAMPLE_MARKER}), not a full export; add "
                           "--allow-sample to load it anyway")
+    # 2. Read the file once: the rows per topic are what the load is checked against afterwards.
     path = os.path.join(args.input_dir, RAW_EVENTS_FILE)
     per_topic, total = read_raw_events_file(path)
     if not total:
         raise DriverError(f"{RAW_EVENTS_FILE} has no rows")
+    # 3. Look at the server's table: it has the columns, and what it already holds for these topics.
     check_raw_events_table(conn)
     before = raw_events_counts(conn, per_topic)
+    # 4. Show the plan: rows in the file and rows already in the table, per topic.
     print(f"\n{RAW_EVENTS_FILE}: {total:,} rows in {len(per_topic)} topic(s) -> {DATABASE}.{RAW_EVENTS}")
     for topic, rows in sorted(per_topic.items()):
         print(f"  {topic}: {rows:,} rows in the file, {before.get(topic, 0):,} already in the table")
+    # 5. Rows already there are safe to load over (copies of a message merge), but it is a choice: ask for it.
     if any(before.get(topic) for topic in per_topic) and not args.allow_nonempty:
         raise DriverError("the table already holds rows for some of these topics. Loading again is safe (copies of "
                           "one message merge into one row) but sends every row again; rerun with --allow-nonempty "
@@ -1399,6 +1417,7 @@ def prepare_raw_events(args, conn) -> RawEventsPlan:
 
 def check_raw_events_loaded(plan: RawEventsPlan, after: dict) -> None:
     """Raises DriverError unless each topic holds at least the file's rows, and exactly them when it was empty."""
+    # A topic fails when it holds fewer rows than the file, or, if it was empty before, any number but the file's.
     problems = [f"{topic}: the file has {wanted:,} rows, the table held {plan.before.get(topic, 0):,} before and "
                 f"holds {after.get(topic, 0):,} now"
                 for topic, wanted in sorted(plan.per_topic.items())
@@ -1411,6 +1430,7 @@ def check_raw_events_loaded(plan: RawEventsPlan, after: dict) -> None:
 def _gzipped_copy(plan: RawEventsPlan):
     """A private directory holding the file gzipped under the name common/load_clickhouse.py loads; removed after.
     Level 1: the loader reads it straight back, so speed matters more than size."""
+    # common/load_clickhouse.py loads "<table>__<name>.csv.gz" files from a directory; make that from the export.
     with tempfile.TemporaryDirectory(prefix="raw-events-") as work_dir:
         target_path = os.path.join(work_dir, f"{RAW_EVENTS}__landing.csv.gz")
         with open(plan.path, "rb") as source, gzip.open(target_path, "wb", compresslevel=1) as target:
@@ -1430,10 +1450,12 @@ def dry_run_raw_events(settings: dict, plan: RawEventsPlan) -> None:
 def load_raw_events(settings: dict, conn, plan: RawEventsPlan, position: int, total_tables: int) -> float:
     """Load the file into raw_events and check the per-topic counts. Returns the seconds taken."""
     started = time.monotonic()
+    # Insert: the loader sends the file to ClickHouse in chunks; a failure says that a rerun is safe.
     with _gzipped_copy(plan) as work_dir:
         _insert_table(settings, work_dir, RAW_EVENTS, _progress_label(position, total_tables, RAW_EVENTS), plan.total,
                       f"Rerunning is safe (copies of one message merge into one row): rerun with --tables {RAW_EVENTS} "
                       "--allow-nonempty.")
+    # Check: count per topic again and compare with the file.
     check_raw_events_loaded(plan, raw_events_counts(conn, plan.per_topic))
     print(f"{RAW_EVENTS}: every topic holds the rows of the file ({plan.total:,} rows)")
     return time.monotonic() - started
@@ -1470,9 +1492,11 @@ def run(args, env: dict) -> None:
     window = check_options(args)
     settings = _connection_settings(env, args)
     delete_settings = _delete_settings(env, settings) if args.delete else None
+    # Decide first whether raw_events is part of this run.
     raw = choose_raw_events(args, window)
     if raw.note:
         print(raw.note)
+    # --input-dir is where landing_events.csv is; without --reuse-converted it is also where the Bronze files are.
     if not args.input_dir:
         if raw.load:
             raise DriverError(f"--input-dir is required to load {RAW_EVENTS} (it holds {RAW_EVENTS_FILE})")
@@ -1483,7 +1507,9 @@ def run(args, env: dict) -> None:
     conn = load_clickhouse.Connection(settings["host"], settings["port"], settings["user"],
                                       settings["password"], settings["secure"])
 
-    raw_plan = prepare_raw_events(args, conn) if raw.load else None     # cheap checks first, before any conversion
+    # Check the file and the table now, before any conversion, so a wrong file or a missing grant fails in seconds.
+    raw_plan = prepare_raw_events(args, conn) if raw.load else None
+    # --tables raw_events on its own: nothing to convert, so load it and finish.
     if raw.only:
         results = []
         load_raw_events_step(args, settings, conn, raw_plan, results)
@@ -1493,6 +1519,7 @@ def run(args, env: dict) -> None:
             _print_final(results, args.input_dir)
         return
 
+    # Every other table goes through the usual run, with the raw_events names taken out of its options.
     bronze_args = argparse.Namespace(**{**vars(args), "tables": raw.tables, "exclude": raw.exclude})
     if args.overlap or window.given:
         outcome = run_windowed(bronze_args, settings, delete_settings, conn, window)
@@ -1501,6 +1528,7 @@ def run(args, env: dict) -> None:
         outcome = run_plain(bronze_args, settings, conn) or (None, None)
         deleted = False
     results, work_dir = outcome
+    # raw_events goes last, after the Bronze tables; on a dry run the Bronze part returned no results.
     if raw_plan is not None:
         load_raw_events_step(args, settings, conn, raw_plan, results)
     if results is not None:
