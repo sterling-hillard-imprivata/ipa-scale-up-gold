@@ -75,14 +75,13 @@ class Job:
         return self.name + ".csv"
 
 
-def build_jobs(mapping, include, exclude, with_idv, tables=None):
+def build_jobs(mapping, exclude, with_idv, tables=None):
     """The tables to export, chosen with the converter's own selection (same names, same defaults)."""
     landing = mapping["landing_events"]
     if tables:
         return _jobs_for_tables(mapping, set(tables))
     # The landing table is export-only: the converter does not know it, so its name never reaches select_tasks.
-    chosen = conv.select_tasks(mapping, [n for n in include if n != landing["source"]],
-                               [n for n in exclude if n != landing["source"]], with_idv)
+    chosen = conv.select_tasks(mapping, [], [n for n in exclude if n != landing["source"]], with_idv)
     jobs = [Job(kind, entry, mapping["metadata_sources"]) for kind, entry in chosen]
     if landing["source"] not in exclude:
         jobs.append(Job("landing", landing, mapping["metadata_sources"]))
@@ -91,7 +90,7 @@ def build_jobs(mapping, include, exclude, with_idv, tables=None):
 
 def _jobs_for_tables(mapping, tables):
     """Exactly the named tables, in the default order. A name is a table's source, its Bronze table or a short
-    name (as for --include); a typo is an error."""
+    name; a typo is an error."""
     entries = mapping["entries"]
     singles = {mapping["locations"]["source"]: ("locations", mapping["locations"]),
                mapping["idv"]["source"]: ("idv", mapping["idv"]),
@@ -251,11 +250,8 @@ def next_step_command(args, jobs, mapping):
     """The converter command that reads exactly the files exported."""
     exported = {j.name for j in jobs} - {mapping["landing_events"]["source"]}   # the converter does not read it
     default_names = {e["source"] for e in mapping["entries"] if e["default"]} | {mapping["locations"]["source"]}
-    include = sorted(exported - default_names - {mapping["idv"]["source"]})
     exclude = sorted(default_names - exported)
     parts = ["python3", "convert_snowflake_extract.py", "--input-dir", shlex.quote(args.output_dir)]
-    if include:
-        parts += ["--include", *include]
     if exclude:
         parts += ["--exclude", *exclude]
     if mapping["idv"]["source"] in exported:
@@ -284,16 +280,14 @@ def _build_parser():
                     help="UTC; export only events with OCCURRED_AT <= this, so every event table is cut at the same "
                          "moment (not applied to locations, which has no OCCURRED_AT)")
     ap.add_argument("--table", nargs="+", default=None, metavar="NAME",
-                    help="export only these tables (same names as --include, also locations, id_proofing_inquiries "
-                         "and landing_events); cannot be combined with --include or --exclude")
+                    help="export only these tables (a table's file name without .csv, e.g. locations, "
+                         "id_proofing_inquiries, landing_events); cannot be combined with --exclude")
     ap.add_argument("--limit", type=int, default=None, metavar="N",
                     help="export at most N rows per table: a SAMPLE for trying the pipeline, not an extract to convert "
                          "or load; the files go in a directory of their own")
-    ap.add_argument("--include", nargs="*", default=[], metavar="NAME",
-                    help="also export these tables, which are off by default (same names as the converter)")
     ap.add_argument("--exclude", nargs="*", default=[], metavar="NAME", help="do not export these tables")
-    ap.add_argument("--idv", action=argparse.BooleanOptionalAction, default=True,
-                    help="export id_proofing_inquiries (default: yes; --no-idv skips it)")
+    ap.add_argument("--no-idv", dest="idv", action="store_false",
+                    help="do not export id_proofing_inquiries (exported by default)")
     ap.add_argument("--keep-going", action="store_true", help="after a failed table, continue with the others")
     ap.add_argument("--force", action="store_true", help="export again even if a verified file already exists")
     ap.add_argument("--no-verify", action="store_true",
@@ -317,8 +311,8 @@ def main(argv=None):
         ap.error(str(e))
     if args.limit is not None and args.limit < 1:
         ap.error("--limit must be a positive number of rows")
-    if args.table and (args.include or args.exclude):
-        ap.error("--table selects exactly the named tables; do not combine it with --include or --exclude")
+    if args.table and args.exclude:
+        ap.error("--table selects exactly the named tables; do not combine it with --exclude")
     sample_marker = os.path.join(args.output_dir, SAMPLE_MARKER)
     if os.path.isdir(args.output_dir):
         has_csv = any(f.endswith(".csv") for f in os.listdir(args.output_dir))
@@ -330,10 +324,10 @@ def main(argv=None):
         ap.error("--output-dir is inside the repository; the exports hold real patient data and must stay outside it")
     try:
         mapping, _ = conv.load_config(args.mapping, os.path.join(HERE, "bronze_schema.json"))
-        jobs = build_jobs(mapping, args.include, args.exclude, args.idv, args.table)
+        jobs = build_jobs(mapping, args.exclude, args.idv, args.table)
     except conv.ConversionError as e:
         sys.exit(f"ERROR: {e}")
-    if "consent_saves" in args.include:
+    if any(j.name == "patient_audit_consent_saves" for j in jobs):
         print("WARNING: consent saves hold first names, last names and emails of patients.", file=sys.stderr)
 
     os.makedirs(args.output_dir, mode=0o700, exist_ok=True)

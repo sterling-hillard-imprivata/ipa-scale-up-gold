@@ -11,8 +11,8 @@ it drives lives in `../common/load_clickhouse.py`. Synthetic data generation is 
 hand for each table. It writes one `<table>.csv` per table (the table name lower-cased, with underscores, for example
 `activity_demographic_identifications.csv`), which is what the converter below reads. The table list and each table's
 Snowflake schema come from `snowflake_extract_mapping.json`, the file the converter uses, so the two cannot drift apart:
-the default is 24 tables (the 22 the converter converts by default, `id_proofing_inquiries` and `landing_events`); `--include <name>` / `--exclude <name>` work as in the
-converter, and `--no-idv` skips `id_proofing_inquiries`. `landing_events.csv` is the raw landing table `LANDING.EVENTS` (export only: the converter does not read it; `--exclude landing_events` skips it). Authentication is the `snow` CLI's own (it may open a browser for
+the default is 24 tables (the 22 the converter converts by default, `id_proofing_inquiries` and `landing_events`); `--exclude <name>` leaves tables out (same names as the
+converter) and `--no-idv` skips `id_proofing_inquiries`. `landing_events.csv` is the raw landing table `LANDING.EVENTS` (export only: the converter does not read it; `--exclude landing_events` skips it). Authentication is the `snow` CLI's own (it may open a browser for
 SSO); the script never handles a password or token. Install and configure `snow` first.
 
 **The files are real patient data** (names, emails, dates of birth, patient ids). They are kept outside the repository
@@ -37,8 +37,8 @@ For `PS_DB_INTEGRATION` the command it runs per table is
 (`PS_REFERENCE_DATA.LOCATIONS` for locations, `LANDING.EVENTS` for landing events). `--role` and `--warehouse` can be changed; `--connection`, `--role`,
 `--warehouse` and `--database` accept letters, digits and `_` only (the connection also `-`).
 
-- **Trying it on a sample.** `--table <name> ...` exports only the named tables (same names as `--include`, plus
-  `locations`, `id_proofing_inquiries` and `landing_events`); it cannot be combined with `--include` or `--exclude`.
+- **Trying it on a sample.** `--table <name> ...` exports only the named tables (a table's file name without `.csv`,
+  or a short name such as `consent_saves`); it cannot be combined with `--exclude`.
   `--limit N` exports at most N rows per table and checks the count against that cap. A `--limit` run is a sample: it
   prints a warning, writes `SAMPLE.txt` in the output directory, prints no converter command, and its directory can never
   be used for a full export (or the other way round). Use a new `--output-dir` for it. The rows are whichever ones

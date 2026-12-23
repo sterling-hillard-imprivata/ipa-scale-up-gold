@@ -170,7 +170,7 @@ class TestTableList(Base):
         m = mapping()
         expected = {e["source"] for e in m["entries"] if e["default"]} | {m["locations"]["source"]}
         self.assertEqual(len(expected), 22)
-        jobs = exp.build_jobs(m, [], [], False)
+        jobs = exp.build_jobs(m, [], False)
         self.assertEqual({j.name for j in jobs}, expected | {"landing_events"})
         converted = {e["source"] for k, e in conv.select_tasks(m, [], [], False)}
         self.assertEqual({j.name for j in jobs} - {"landing_events"}, converted)
@@ -183,9 +183,9 @@ class TestTableList(Base):
 
     def test_landing_events_can_be_excluded_and_is_not_in_the_converter_command(self):
         m = mapping()
-        names = {j.name for j in exp.build_jobs(m, [], ["landing_events"], False)}
+        names = {j.name for j in exp.build_jobs(m, ["landing_events"], False)}
         self.assertNotIn("landing_events", names)
-        jobs = exp.build_jobs(m, [], [], False)
+        jobs = exp.build_jobs(m, [], False)
         cmd = exp.next_step_command(mock.Mock(output_dir="/data/x"), jobs, m)
         self.assertNotIn("landing_events", cmd)
 
@@ -196,21 +196,35 @@ class TestTableList(Base):
         self.assertEqual(m["locations"]["snowflake_schema"], "PS_REFERENCE_DATA")
         self.assertEqual({e["snowflake_schema"] for e in m["entries"]}, {"BUSINESS"})
 
-    def test_include_exclude_and_idv(self):
+    def test_exclude_and_idv(self):
         m = mapping()
-        names = {j.name for j in exp.build_jobs(m, ["consent_saves"], ["patient_audit_reads"], True)}
+        names = {j.name for j in exp.build_jobs(m, ["patient_audit_reads"], True)}
         self.assertIn("patient_audit_consent_saves", names)
         self.assertIn("id_proofing_inquiries", names)
         self.assertNotIn("patient_audit_reads", names)
+        self.assertNotIn("id_proofing_inquiries", {j.name for j in exp.build_jobs(m, [], False)})
         with self.assertRaises(conv.ConversionError):
-            exp.build_jobs(m, ["no_such_table"], [], False)
+            exp.build_jobs(m, ["no_such_table"], False)
+
+    def test_include_and_idv_flags_are_gone_and_no_idv_skips_the_inquiries(self):
+        for flag in ("--include", "--idv"):
+            code, _, _ = self.run_main(flag)
+            self.assertEqual(code, 2, flag)
+        self.run_main("--no-idv", "--table", "locations", "id_proofing_inquiries")
+        self.assertIn("id_proofing_inquiries.csv", self.files())
+
+    def test_consent_saves_warns_about_patient_data_when_exported(self):
+        _, _, err = self.run_main(*self.only("patient_audit_consent_saves"))
+        self.assertIn("consent saves hold first names", err)
+        _, _, err = self.run_main("--exclude", "patient_audit_consent_saves", *self.only("locations")[2:])
+        self.assertNotIn("consent saves", err)
 
     def test_table_exports_exactly_the_named_tables(self):
         code, out, _ = self.run_main("--table", "landing_events", "locations", "consent_saves")
         self.assertEqual(code, 0)
         self.assertEqual(self.files(), ["landing_events.csv", "locations.csv", "patient_audit_consent_saves.csv"])
 
-    def test_table_rejects_a_typo_and_include_or_exclude(self):
+    def test_table_rejects_a_typo_and_exclude(self):
         code, _, _ = self.run_main("--table", "no_such_table")
         self.assertIn("unknown table", str(code))
         code, _, err = self.run_main("--table", "locations", "--exclude", "landing_events")
@@ -258,11 +272,10 @@ class TestTableList(Base):
 
     def test_next_step_names_excludes_and_idv(self):
         m = mapping()
-        jobs = exp.build_jobs(m, [], ["locations", "consent_saves"], True)
+        jobs = exp.build_jobs(m, ["locations", "consent_saves"], True)
         args = mock.Mock(output_dir="/data/x y")
         cmd = exp.next_step_command(args, jobs, m)
         self.assertIn("--input-dir '/data/x y'", cmd)
-        self.assertNotIn("--include", cmd)
         self.assertIn("--exclude locations patient_audit_consent_saves", cmd)
         self.assertTrue(cmd.endswith("--idv"))
 
