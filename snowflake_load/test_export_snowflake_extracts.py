@@ -56,6 +56,10 @@ else:
     header = list(mapping["metadata_sources"]) + ["PAYLOAD"]
 if table in listed("STUB_BADHEADER"):
     header = ["WRONG", "HEADER"]
+if argv[argv.index("--format") + 1] == "json":
+    print(json.dumps([{{h: f"{{SECRET}}-{{i}}" if j == 0 else 'say "hi"\\nsecond line' for j, h in enumerate(header)}}
+                      for i in range(rows)]))
+    sys.exit(0)
 out = csv.writer(sys.stdout)
 out.writerow(header)
 for i in range(rows):
@@ -218,6 +222,35 @@ class TestTableList(Base):
         self.assertIn("consent saves hold first names", err)
         _, _, err = self.run_main("--exclude", "patient_audit_consent_saves", *self.only("locations")[2:])
         self.assertNotIn("consent saves", err)
+
+    def test_format_json_writes_json_files_verified_by_row_count(self):
+        code, out, _ = self.run_main("--format", "json", *self.only("locations", "landing_events"))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.files(), ["landing_events.json", "locations.json"])
+        with open(os.path.join(self.out, "locations.json"), encoding="utf-8") as f:
+            self.assertEqual(len(json.load(f)), 3)
+        self.assertEqual([c[c.index("--format") + 1] for c in self.export_calls()], ["json", "json"])
+        counts = [c for c in self.calls() if c[c.index("-q") + 1].startswith("select count")]
+        self.assertEqual([c[c.index("--format") + 1] for c in counts], ["csv", "csv"])
+        self.assertNotIn("convert_snowflake_extract.py", out)
+        self.assertIn("converter reads CSV only", out)
+
+    def test_format_json_checks_columns_and_count(self):
+        self.set_stub(badheader="LOCATIONS")
+        code, _, err = self.run_main("--format", "json", "--table", "locations")
+        self.assertEqual(code, 1)
+        self.assertIn("lack the column", err)
+        self.assertEqual(self.files(), [])
+        self.set_stub(count_delta=1)
+        code, _, err = self.run_main("--format", "json", "--table", "landing_events")
+        self.assertEqual(code, 1)
+        self.assertIn("count(*)", err)
+
+    def test_format_defaults_to_csv_and_rejects_others(self):
+        self.run_main("--table", "locations")
+        self.assertEqual(self.files(), ["locations.csv"])
+        code, _, _ = self.run_main("--format", "parquet", "--table", "locations")
+        self.assertEqual(code, 2)
 
     def test_table_exports_exactly_the_named_tables(self):
         code, out, _ = self.run_main("--table", "landing_events", "locations", "consent_saves")

@@ -37,6 +37,11 @@ For `PS_DB_INTEGRATION` the command it runs per table is
 (`PS_REFERENCE_DATA.LOCATIONS` for locations, `LANDING.EVENTS` for landing events). `--role` and `--warehouse` can be changed; `--connection`, `--role`,
 `--warehouse` and `--database` accept letters, digits and `_` only (the connection also `-`).
 
+- **`--format csv|json`.** CSV is the default. `--format json` writes `<table>.json` (one JSON list of row objects, from
+  `snow sql --format json`) and checks it the same way: it must parse, the rows must hold the columns the converter
+  reads (an empty table has no rows to check), and the row count must match `count(*)`. The converter and loader read
+  CSV only, so a JSON export prints no converter command. A JSON file is read whole into memory to be checked, so
+  the largest tables need much more memory than CSV does.
 - **Trying it on a sample.** `--table <name> ...` exports only the named tables (a table's file name without `.csv`,
   or a short name such as `consent_saves`); it cannot be combined with `--exclude`.
   `--limit N` exports at most N rows per table and checks the count against that cap. A `--limit` run is a sample: it

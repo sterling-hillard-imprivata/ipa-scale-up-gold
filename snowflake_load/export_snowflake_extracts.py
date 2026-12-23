@@ -19,6 +19,7 @@ only table names, column names, row counts, sizes and seconds.
 import argparse
 import csv
 import datetime
+import json
 import os
 import re
 import shlex
@@ -59,6 +60,7 @@ class Job:
         self.kind = kind                      # "event", "idv", "locations" or "landing"
         self.name = entry["source"]           # also the file base name
         self.schema = entry["snowflake_schema"]
+        self.extension = "csv"                # set to the --format by main()
         self.table = entry["table"] if kind == "landing" else self.name.upper()
         self.has_occurred_at = kind not in ("locations", "landing")
         if kind == "landing":
@@ -72,7 +74,7 @@ class Job:
 
     @property
     def filename(self):
-        return self.name + ".csv"
+        return f"{self.name}.{self.extension}"
 
 
 def build_jobs(mapping, exclude, with_idv, tables=None):
@@ -129,9 +131,9 @@ def table_ref(args, job):
     return f"{args.database}.{job.schema}.{job.table}"
 
 
-def snow_command(args, query):
+def snow_command(args, query, fmt="csv"):
     return ["snow", "sql", "-c", args.connection, "--role", args.role, "--warehouse", args.warehouse,
-            "--format", "csv", "-q", query]
+            "--format", fmt, "-q", query]
 
 
 def export_query(args, job):
@@ -181,9 +183,28 @@ def run_count(args, job):
     return int(rows[-1][0].strip())
 
 
+def _verify_json(path, job):
+    """The row count of a JSON export (a list of row objects); InvalidFile if it is not that or a row lacks a
+    column the converter needs. An empty list has no columns to check."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (ValueError, UnicodeDecodeError) as e:
+        raise InvalidFile(f"{job.name}: not parseable as UTF-8 JSON ({type(e).__name__})") from None
+    if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
+        raise InvalidFile(f"{job.name}: the JSON export is not a list of rows")
+    if data:
+        missing = [c for c in job.expected_columns if c not in data[0]]
+        if missing:
+            raise InvalidFile(f"{job.name}: the rows lack the column(s) {missing} the converter reads")
+    return len(data)
+
+
 def verify_file(path, job):
     """The data rows in a file whose header is the expected one; InvalidFile if it is empty, lacks a column
-    the converter needs, or is not CSV. Counts the way the converter reads the file."""
+    the converter needs, or is not CSV (or JSON, for --format json). Counts the way the converter reads the file."""
+    if job.extension == "json":
+        return _verify_json(path, job)
     try:
         with open(path, newline="", encoding="utf-8") as f:
             reader = csv.reader(f)
@@ -212,7 +233,7 @@ def check_count(args, job, rows):
 
 
 def export_one(args, job):
-    """Export one table to <output-dir>/<name>.csv. Returns (status, rows). The final file appears only
+    """Export one table to <output-dir>/<name>.<format>. Returns (status, rows). The final file appears only
     after snow exits 0, the file parses with the expected header and (unless --no-verify) the count matches."""
     final = os.path.join(args.output_dir, job.filename)
     if os.path.exists(final) and not args.force and not args.limit:
@@ -228,7 +249,7 @@ def export_one(args, job):
     fd, temp = tempfile.mkstemp(prefix=f".{job.name}.", suffix=".tmp", dir=args.output_dir)
     try:
         with os.fdopen(fd, "wb") as out:
-            done = _run(snow_command(args, export_query(args, job)), out)
+            done = _run(snow_command(args, export_query(args, job), args.format), out)
         if done.returncode != 0:
             detail = safe_stderr_line(done.stderr)
             raise ExportError(f"{job.name}: snow exited {done.returncode}" + (f": {detail}" if detail else ""))
@@ -279,6 +300,9 @@ def _build_parser():
     ap.add_argument("--until", default=None, metavar="'YYYY-MM-DD HH:MM:SS'",
                     help="UTC; export only events with OCCURRED_AT <= this, so every event table is cut at the same "
                          "moment (not applied to locations, which has no OCCURRED_AT)")
+    ap.add_argument("--format", choices=["csv", "json"], default="csv",
+                    help="file format (default: csv). The converter reads CSV only, so a json export prints no "
+                         "converter command")
     ap.add_argument("--table", nargs="+", default=None, metavar="NAME",
                     help="export only these tables (a table's file name without .csv, e.g. locations, "
                          "id_proofing_inquiries, landing_events); cannot be combined with --exclude")
@@ -314,7 +338,7 @@ def main(argv=None):
         ap.error("--table selects exactly the named tables; do not combine it with --exclude")
     sample_marker = os.path.join(args.output_dir, SAMPLE_MARKER)
     if os.path.isdir(args.output_dir):
-        has_csv = any(f.endswith(".csv") for f in os.listdir(args.output_dir))
+        has_csv = any(f.endswith((".csv", ".json")) for f in os.listdir(args.output_dir))
         if args.limit and has_csv and not os.path.exists(sample_marker):
             ap.error("--limit writes a sample and would replace full extract files; use a new --output-dir")
         if not args.limit and os.path.exists(sample_marker):
@@ -334,6 +358,8 @@ def main(argv=None):
         print(f"WARNING: {args.output_dir} is readable by other users; the files are 0600 but consider 'chmod 700'.",
               file=sys.stderr)
     args.output_dir = os.path.abspath(args.output_dir)
+    for job in jobs:
+        job.extension = args.format
     if args.limit:
         with open(os.path.join(args.output_dir, SAMPLE_MARKER), "w", encoding="utf-8") as marker:
             marker.write(f"Sample: at most {args.limit} rows per table. Not an extract; do not convert or load.\n")
@@ -375,6 +401,9 @@ def main(argv=None):
         return 1
     if args.limit:
         print(f"\nSample written (at most {args.limit} rows per table); no converter command is printed for a sample.")
+        return 0
+    if args.format != "csv":
+        print(f"\n{args.format} files written; the converter reads CSV only, so there is no converter command.")
         return 0
     print("\nNext step, from this folder:\n  " + next_step_command(args, jobs, mapping))
     return 0
