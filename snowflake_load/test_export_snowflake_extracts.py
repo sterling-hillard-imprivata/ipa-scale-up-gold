@@ -120,6 +120,8 @@ class Base(unittest.TestCase):
         drop = [e["source"] for e in mapping()["entries"] if e["default"] and e["source"] not in keep]
         if "locations" not in keep:
             drop.append("locations")
+        if "landing_events" not in keep:
+            drop.append("landing_events")
         return ["--exclude", *drop]
 
     def files(self):
@@ -169,9 +171,23 @@ class TestTableList(Base):
         expected = {e["source"] for e in m["entries"] if e["default"]} | {m["locations"]["source"]}
         self.assertEqual(len(expected), 22)
         jobs = exp.build_jobs(m, [], [], False)
-        self.assertEqual({j.name for j in jobs}, expected)
+        self.assertEqual({j.name for j in jobs}, expected | {"landing_events"})
         converted = {e["source"] for k, e in conv.select_tasks(m, [], [], False)}
-        self.assertEqual({j.name for j in jobs}, converted)
+        self.assertEqual({j.name for j in jobs} - {"landing_events"}, converted)
+
+    def test_landing_events_is_exported_from_landing_schema_without_a_cut_off(self):
+        code, _, _ = self.run_main("--until", "2026-11-17 09:00:00", *self.only("landing_events"))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.files(), ["landing_events.csv"])
+        self.assertEqual(self.export_calls()[0][-1], "select * from PS_DB_INTEGRATION.LANDING.EVENTS")
+
+    def test_landing_events_can_be_excluded_and_is_not_in_the_converter_command(self):
+        m = mapping()
+        names = {j.name for j in exp.build_jobs(m, [], ["landing_events"], False)}
+        self.assertNotIn("landing_events", names)
+        jobs = exp.build_jobs(m, [], [], False)
+        cmd = exp.next_step_command(mock.Mock(output_dir="/data/x"), jobs, m)
+        self.assertNotIn("landing_events", cmd)
 
     def test_every_table_has_a_snowflake_schema(self):
         m = mapping()
@@ -189,10 +205,10 @@ class TestTableList(Base):
         with self.assertRaises(conv.ConversionError):
             exp.build_jobs(m, ["no_such_table"], [], False)
 
-    def test_full_default_run_exports_twenty_two_files_and_prints_the_next_step(self):
+    def test_full_default_run_exports_twenty_three_files_and_prints_the_next_step(self):
         code, out, _ = self.run_main()
         self.assertEqual(code, 0)
-        self.assertEqual(len(self.files()), 22)
+        self.assertEqual(len(self.files()), 23)
         self.assertIn("python3 convert_snowflake_extract.py --input-dir " + self.out, out)
         self.assertNotIn("--exclude", out.split("Next step")[1])
 
@@ -343,7 +359,7 @@ class TestKeepGoing(Base):
         self.set_stub(fail="PATIENT_AUDIT_CREATIONS")
         code, out, err = self.run_main("--keep-going")
         self.assertEqual(code, 1)
-        self.assertEqual(len(self.files()), 21)
+        self.assertEqual(len(self.files()), 22)
         self.assertNotIn("patient_audit_creations.csv", self.files())
         self.assertIn("1 table(s) failed", err)
         self.assertIn("FAILED", out)

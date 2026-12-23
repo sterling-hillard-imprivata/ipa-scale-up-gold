@@ -55,12 +55,14 @@ class InvalidFile(Exception):
 
 class Job:
     def __init__(self, kind, entry, metadata_columns):
-        self.kind = kind                      # "event", "idv" or "locations"
+        self.kind = kind                      # "event", "idv", "locations" or "landing"
         self.name = entry["source"]           # also the file base name
         self.schema = entry["snowflake_schema"]
-        self.table = self.name.upper()
-        self.has_occurred_at = kind != "locations"
-        if kind == "event":
+        self.table = entry["table"] if kind == "landing" else self.name.upper()
+        self.has_occurred_at = kind not in ("locations", "landing")
+        if kind == "landing":
+            self.expected_columns = []        # raw landing table: only a non-empty, parseable CSV is checked
+        elif kind == "event":
             self.expected_columns = list(metadata_columns)
         elif kind == "idv":
             self.expected_columns = list(conv.IDV_STATUS_COLUMNS)
@@ -74,9 +76,13 @@ class Job:
 
 def build_jobs(mapping, include, exclude, with_idv):
     """The tables to export, chosen with the converter's own selection (same names, same defaults)."""
-    jobs = []
-    for kind, entry in conv.select_tasks(mapping, include, exclude, with_idv):
-        jobs.append(Job(kind, entry, mapping["metadata_sources"]))
+    landing = mapping["landing_events"]
+    # The landing table is export-only: the converter does not know it, so its name never reaches select_tasks.
+    chosen = conv.select_tasks(mapping, [n for n in include if n != landing["source"]],
+                               [n for n in exclude if n != landing["source"]], with_idv)
+    jobs = [Job(kind, entry, mapping["metadata_sources"]) for kind, entry in chosen]
+    if landing["source"] not in exclude:
+        jobs.append(Job("landing", landing, mapping["metadata_sources"]))
     return jobs
 
 
@@ -219,7 +225,7 @@ def export_one(args, job):
 
 def next_step_command(args, jobs, mapping):
     """The converter command that reads exactly the files exported."""
-    exported = {j.name for j in jobs}
+    exported = {j.name for j in jobs} - {mapping["landing_events"]["source"]}   # the converter does not read it
     default_names = {e["source"] for e in mapping["entries"] if e["default"]} | {mapping["locations"]["source"]}
     include = sorted(exported - default_names - {mapping["idv"]["source"]})
     exclude = sorted(default_names - exported)

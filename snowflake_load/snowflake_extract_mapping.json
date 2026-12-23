@@ -229,5 +229,10 @@
   "snowflake_schema": "BUSINESS",
   "table": "idv_proofing_events_silver_mv",
   "variant": "inquiryCompleted"
+ },
+ "landing_events": {
+  "source": "landing_events",
+  "snowflake_schema": "LANDING",
+  "table": "EVENTS"
  }
 }

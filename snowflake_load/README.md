@@ -12,7 +12,8 @@ hand for each table. It writes one `<table>.csv` per table (the table name lower
 `activity_demographic_identifications.csv`), which is what the converter below reads. The table list and each table's
 Snowflake schema come from `snowflake_extract_mapping.json`, the file the converter uses, so the two cannot drift apart:
 the default is the 22 tables the converter converts by default; `--include <name>` / `--exclude <name>` work as in the
-converter (`--idv` adds `id_proofing_inquiries`). Authentication is the `snow` CLI's own (it may open a browser for
+converter (`--idv` adds `id_proofing_inquiries`). It also exports the raw landing table `LANDING.EVENTS` as
+`landing_events.csv` (export only: the converter does not read it; `--exclude landing_events` skips it). Authentication is the `snow` CLI's own (it may open a browser for
 SSO); the script never handles a password or token. Install and configure `snow` first.
 
 **The files are real patient data** (names, emails, dates of birth, patient ids). They are kept outside the repository
@@ -34,12 +35,13 @@ python3 export_snowflake_extracts.py --connection <snow connection> --database <
 
 For `PS_DB_INTEGRATION` the command it runs per table is
 `snow sql -c <connection> --role PS_ALL_TENANTS --warehouse PS_WH_QUERIES --format csv -q "select * from PS_DB_INTEGRATION.BUSINESS.<TABLE>"`
-(`PS_REFERENCE_DATA.LOCATIONS` for locations). `--role` and `--warehouse` can be changed; `--connection`, `--role`,
+(`PS_REFERENCE_DATA.LOCATIONS` for locations, `LANDING.EVENTS` for landing events). `--role` and `--warehouse` can be changed; `--connection`, `--role`,
 `--warehouse` and `--database` accept letters, digits and `_` only (the connection also `-`).
 
 - **Why `--until`.** The tables are exported one after another, which can take hours, while events keep arriving.
   Without `--until` the files are not one snapshot. `--until` adds `where OCCURRED_AT <= '<timestamp>'` to every event
-  table. It is not applied to `locations`, which has no `OCCURRED_AT`.
+  table. It is not applied to `locations`, which has no `OCCURRED_AT`, nor to `landing_events`, whose columns have not been
+  confirmed.
 - **Safe writes.** Each file is written under a hidden temporary name and renamed only after `snow` exited 0, the output
   parses as CSV and its header has the columns the converter reads. A failed or empty export leaves no file. The run
   stops at the first failed table unless `--keep-going`; the exit code is non-zero if any table failed.
