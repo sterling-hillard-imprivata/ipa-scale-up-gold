@@ -37,6 +37,8 @@ mapping = json.load(open(os.environ["STUB_MAPPING"]))
 SECRET = "{SECRET}"
 def listed(name):
     return [t for t in os.environ.get(name, "").split(",") if t]
+if os.environ.get("STUB_BANNER"):
+    print("Opening in existing browser session.")
 table = query.split(" from ")[1].split(" ")[0].split(".")[-1]
 rows = int(os.environ.get("STUB_ROWS", "3"))
 if query.startswith("select count(*)"):
@@ -56,6 +58,10 @@ else:
     header = list(mapping["metadata_sources"]) + ["PAYLOAD"]
 if table in listed("STUB_BADHEADER"):
     header = ["WRONG", "HEADER"]
+if argv[argv.index("--format") + 1] == "json":
+    print(json.dumps([{{h: f"{{SECRET}}-{{i}}" if j == 0 else 'say "hi"\\nsecond line' for j, h in enumerate(header)}}
+                      for i in range(rows)]))
+    sys.exit(0)
 out = csv.writer(sys.stdout)
 out.writerow(header)
 for i in range(rows):
@@ -120,7 +126,9 @@ class Base(unittest.TestCase):
         drop = [e["source"] for e in mapping()["entries"] if e["default"] and e["source"] not in keep]
         if "locations" not in keep:
             drop.append("locations")
-        return ["--exclude", *drop]
+        if "landing_events" not in keep:
+            drop.append("landing_events")
+        return ["--exclude", *drop] + ([] if "id_proofing_inquiries" in keep else ["--no-idv"])
 
     def files(self):
         return sorted(os.listdir(self.out)) if os.path.isdir(self.out) else []
@@ -168,10 +176,24 @@ class TestTableList(Base):
         m = mapping()
         expected = {e["source"] for e in m["entries"] if e["default"]} | {m["locations"]["source"]}
         self.assertEqual(len(expected), 22)
-        jobs = exp.build_jobs(m, [], [], False)
-        self.assertEqual({j.name for j in jobs}, expected)
+        jobs = exp.build_jobs(m, [], False)
+        self.assertEqual({j.name for j in jobs}, expected | {"landing_events"})
         converted = {e["source"] for k, e in conv.select_tasks(m, [], [], False)}
-        self.assertEqual({j.name for j in jobs}, converted)
+        self.assertEqual({j.name for j in jobs} - {"landing_events"}, converted)
+
+    def test_landing_events_is_exported_from_landing_schema_without_a_cut_off(self):
+        code, _, _ = self.run_main("--until", "2026-11-17 09:00:00", *self.only("landing_events"))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.files(), ["landing_events.csv"])
+        self.assertEqual(self.export_calls()[0][-1], "select * from PS_DB_INTEGRATION.LANDING.EVENTS")
+
+    def test_landing_events_can_be_excluded_and_is_not_in_the_converter_command(self):
+        m = mapping()
+        names = {j.name for j in exp.build_jobs(m, ["landing_events"], False)}
+        self.assertNotIn("landing_events", names)
+        jobs = exp.build_jobs(m, [], False)
+        cmd = exp.next_step_command(mock.Mock(output_dir="/data/x"), jobs, m)
+        self.assertNotIn("landing_events", cmd)
 
     def test_every_table_has_a_snowflake_schema(self):
         m = mapping()
@@ -180,29 +202,124 @@ class TestTableList(Base):
         self.assertEqual(m["locations"]["snowflake_schema"], "PS_REFERENCE_DATA")
         self.assertEqual({e["snowflake_schema"] for e in m["entries"]}, {"BUSINESS"})
 
-    def test_include_exclude_and_idv(self):
+    def test_exclude_and_idv(self):
         m = mapping()
-        names = {j.name for j in exp.build_jobs(m, ["consent_saves"], ["patient_audit_reads"], True)}
+        names = {j.name for j in exp.build_jobs(m, ["patient_audit_reads"], True)}
         self.assertIn("patient_audit_consent_saves", names)
         self.assertIn("id_proofing_inquiries", names)
         self.assertNotIn("patient_audit_reads", names)
+        self.assertNotIn("id_proofing_inquiries", {j.name for j in exp.build_jobs(m, [], False)})
         with self.assertRaises(conv.ConversionError):
-            exp.build_jobs(m, ["no_such_table"], [], False)
+            exp.build_jobs(m, ["no_such_table"], False)
 
-    def test_full_default_run_exports_twenty_two_files_and_prints_the_next_step(self):
+    def test_include_and_idv_flags_are_gone_and_no_idv_skips_the_inquiries(self):
+        for flag in ("--include", "--idv"):
+            code, _, _ = self.run_main(flag)
+            self.assertEqual(code, 2, flag)
+        self.run_main("--no-idv", "--table", "locations", "id_proofing_inquiries")
+        self.assertIn("id_proofing_inquiries.csv", self.files())
+
+    def test_consent_saves_warns_about_patient_data_when_exported(self):
+        _, _, err = self.run_main(*self.only("patient_audit_consent_saves"))
+        self.assertIn("consent saves hold first names", err)
+        _, _, err = self.run_main("--exclude", "patient_audit_consent_saves", *self.only("locations")[2:])
+        self.assertNotIn("consent saves", err)
+
+    def test_format_json_writes_json_files_verified_by_row_count(self):
+        code, out, _ = self.run_main("--format", "json", *self.only("locations", "landing_events"))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.files(), ["landing_events.json", "locations.json"])
+        with open(os.path.join(self.out, "locations.json"), encoding="utf-8") as f:
+            self.assertEqual(len(json.load(f)), 3)
+        self.assertEqual([c[c.index("--format") + 1] for c in self.export_calls()], ["json", "json"])
+        counts = [c for c in self.calls() if c[c.index("-q") + 1].startswith("select count")]
+        self.assertEqual([c[c.index("--format") + 1] for c in counts], ["csv", "csv"])
+        self.assertNotIn("convert_snowflake_extract.py", out)
+        self.assertIn("converter reads CSV only", out)
+
+    def test_format_json_checks_columns_and_count(self):
+        self.set_stub(badheader="LOCATIONS")
+        code, _, err = self.run_main("--format", "json", "--table", "locations")
+        self.assertEqual(code, 1)
+        self.assertIn("lack the column", err)
+        self.assertEqual(self.files(), [])
+        self.set_stub(count_delta=1)
+        code, _, err = self.run_main("--format", "json", "--table", "landing_events")
+        self.assertEqual(code, 1)
+        self.assertIn("count(*)", err)
+
+    def test_format_defaults_to_csv_and_rejects_others(self):
+        self.run_main("--table", "locations")
+        self.assertEqual(self.files(), ["locations.csv"])
+        code, _, _ = self.run_main("--format", "parquet", "--table", "locations")
+        self.assertEqual(code, 2)
+
+    def test_the_snow_sign_in_banner_is_not_part_of_the_file(self):
+        for fmt in ("csv", "json"):
+            shutil.rmtree(self.out, True)
+            self.set_stub(banner=1)
+            code, _, _ = self.run_main("--format", fmt, *self.only("locations"))
+            self.assertEqual(code, 0, fmt)
+            with open(os.path.join(self.out, f"locations.{fmt}"), encoding="utf-8") as f:
+                self.assertNotIn("Opening in existing browser session", f.read())
+
+    def test_table_exports_exactly_the_named_tables(self):
+        code, out, _ = self.run_main("--table", "landing_events", "locations", "consent_saves")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.files(), ["landing_events.csv", "locations.csv", "patient_audit_consent_saves.csv"])
+
+    def test_table_rejects_a_typo_and_exclude(self):
+        code, _, _ = self.run_main("--table", "no_such_table")
+        self.assertIn("unknown table", str(code))
+        code, _, err = self.run_main("--table", "locations", "--exclude", "landing_events")
+        self.assertEqual(code, 2)
+        self.assertIn("do not combine", err)
+
+    def test_limit_caps_the_export_and_the_count_and_writes_a_sample_marker(self):
+        code, out, err = self.run_main("--limit", "5", "--table", "locations")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.export_calls()[0][-1], "select * from PS_DB_INTEGRATION.PS_REFERENCE_DATA.LOCATIONS limit 5")
+        self.assertIn("SAMPLE", err)
+        self.assertIn("SAMPLE.txt", os.listdir(self.out))
+        self.assertNotIn("convert_snowflake_extract.py", out)
+
+    def test_limit_works_with_until_and_the_count_matches_the_cap(self):
+        self.run_main("--limit", "5", "--until", "2026-11-17 09:00:00", "--table", "activity_identifications")
+        queries = [c[-1] for c in self.calls()]
+        self.assertIn("select * from PS_DB_INTEGRATION.BUSINESS.ACTIVITY_IDENTIFICATIONS "
+                      "where OCCURRED_AT <= '2026-11-17 09:00:00' limit 5", queries)
+        self.assertIn("select count(*) from (select 1 from PS_DB_INTEGRATION.BUSINESS.ACTIVITY_IDENTIFICATIONS "
+                      "where OCCURRED_AT <= '2026-11-17 09:00:00' limit 5)", queries)
+
+    def test_limit_must_be_positive(self):
+        code, _, err = self.run_main("--limit", "0", "--table", "locations")
+        self.assertEqual(code, 2)
+        self.assertIn("--limit", err)
+
+    def test_a_sample_and_a_full_export_never_share_a_directory(self):
+        self.run_main("--limit", "5", "--table", "locations")
+        code, _, err = self.run_main("--table", "locations")
+        self.assertEqual(code, 2)
+        self.assertIn("holds a sample", err)
+        shutil.rmtree(self.out)
+        self.run_main("--table", "locations")
+        code, _, err = self.run_main("--limit", "5", "--table", "locations")
+        self.assertEqual(code, 2)
+        self.assertIn("would replace full extract files", err)
+
+    def test_full_default_run_exports_twenty_four_files_and_prints_the_next_step(self):
         code, out, _ = self.run_main()
         self.assertEqual(code, 0)
-        self.assertEqual(len(self.files()), 22)
+        self.assertEqual(len(self.files()), 24)
         self.assertIn("python3 convert_snowflake_extract.py --input-dir " + self.out, out)
         self.assertNotIn("--exclude", out.split("Next step")[1])
 
     def test_next_step_names_excludes_and_idv(self):
         m = mapping()
-        jobs = exp.build_jobs(m, [], ["locations", "consent_saves"], True)
+        jobs = exp.build_jobs(m, ["locations", "consent_saves"], True)
         args = mock.Mock(output_dir="/data/x y")
         cmd = exp.next_step_command(args, jobs, m)
         self.assertIn("--input-dir '/data/x y'", cmd)
-        self.assertNotIn("--include", cmd)
         self.assertIn("--exclude locations patient_audit_consent_saves", cmd)
         self.assertTrue(cmd.endswith("--idv"))
 
@@ -343,7 +460,7 @@ class TestKeepGoing(Base):
         self.set_stub(fail="PATIENT_AUDIT_CREATIONS")
         code, out, err = self.run_main("--keep-going")
         self.assertEqual(code, 1)
-        self.assertEqual(len(self.files()), 21)
+        self.assertEqual(len(self.files()), 23)
         self.assertNotIn("patient_audit_creations.csv", self.files())
         self.assertIn("1 table(s) failed", err)
         self.assertIn("FAILED", out)

@@ -11,8 +11,8 @@ it drives lives in `../common/load_clickhouse.py`. Synthetic data generation is 
 hand for each table. It writes one `<table>.csv` per table (the table name lower-cased, with underscores, for example
 `activity_demographic_identifications.csv`), which is what the converter below reads. The table list and each table's
 Snowflake schema come from `snowflake_extract_mapping.json`, the file the converter uses, so the two cannot drift apart:
-the default is the 22 tables the converter converts by default; `--include <name>` / `--exclude <name>` work as in the
-converter (`--idv` adds `id_proofing_inquiries`). Authentication is the `snow` CLI's own (it may open a browser for
+the default is 24 tables (the 22 the converter converts by default, `id_proofing_inquiries` and `landing_events`); `--exclude <name>` leaves tables out (same names as the
+converter) and `--no-idv` skips `id_proofing_inquiries`. `landing_events.csv` is the raw landing table `LANDING.EVENTS` (export only: the converter does not read it; `--exclude landing_events` skips it). Authentication is the `snow` CLI's own (it may open a browser for
 SSO); the script never handles a password or token. Install and configure `snow` first.
 
 **The files are real patient data** (names, emails, dates of birth, patient ids). They are kept outside the repository
@@ -34,12 +34,24 @@ python3 export_snowflake_extracts.py --connection <snow connection> --database <
 
 For `PS_DB_INTEGRATION` the command it runs per table is
 `snow sql -c <connection> --role PS_ALL_TENANTS --warehouse PS_WH_QUERIES --format csv -q "select * from PS_DB_INTEGRATION.BUSINESS.<TABLE>"`
-(`PS_REFERENCE_DATA.LOCATIONS` for locations). `--role` and `--warehouse` can be changed; `--connection`, `--role`,
+(`PS_REFERENCE_DATA.LOCATIONS` for locations, `LANDING.EVENTS` for landing events). `--role` and `--warehouse` can be changed; `--connection`, `--role`,
 `--warehouse` and `--database` accept letters, digits and `_` only (the connection also `-`).
 
+- **`--format csv|json`.** CSV is the default. `--format json` writes `<table>.json` (one JSON list of row objects, from
+  `snow sql --format json`) and checks it the same way: it must parse, the rows must hold the columns the converter
+  reads (an empty table has no rows to check), and the row count must match `count(*)`. The converter and loader read
+  CSV only, so a JSON export prints no converter command. A JSON file is read whole into memory to be checked, so
+  the largest tables need much more memory than CSV does.
+- **Trying it on a sample.** `--table <name> ...` exports only the named tables (a table's file name without `.csv`,
+  or a short name such as `consent_saves`); it cannot be combined with `--exclude`.
+  `--limit N` exports at most N rows per table and checks the count against that cap. A `--limit` run is a sample: it
+  prints a warning, writes `SAMPLE.txt` in the output directory, prints no converter command, and its directory can never
+  be used for a full export (or the other way round). Use a new `--output-dir` for it. The rows are whichever ones
+  Snowflake returns first, not a representative sample.
 - **Why `--until`.** The tables are exported one after another, which can take hours, while events keep arriving.
   Without `--until` the files are not one snapshot. `--until` adds `where OCCURRED_AT <= '<timestamp>'` to every event
-  table. It is not applied to `locations`, which has no `OCCURRED_AT`.
+  table. It is not applied to `locations`, which has no `OCCURRED_AT`, nor to `landing_events`, whose columns have not been
+  confirmed.
 - **Safe writes.** Each file is written under a hidden temporary name and renamed only after `snow` exited 0, the output
   parses as CSV and its header has the columns the converter reads. A failed or empty export leaves no file. The run
   stops at the first failed table unless `--keep-going`; the exit code is non-zero if any table failed.

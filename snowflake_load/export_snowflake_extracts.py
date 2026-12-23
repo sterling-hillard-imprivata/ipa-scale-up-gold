@@ -19,8 +19,11 @@ only table names, column names, row counts, sizes and seconds.
 import argparse
 import csv
 import datetime
+import io
+import json
 import os
 import re
+import shutil
 import shlex
 import subprocess
 import sys
@@ -39,6 +42,9 @@ IDENTIFIER = re.compile(r"[A-Za-z0-9_]+")
 CONNECTION = re.compile(r"[A-Za-z0-9_-]+")
 UNTIL = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}")
 STDERR_LIMIT = 200
+SAMPLE_MARKER = "SAMPLE.txt"
+# Lines the snow CLI prints to stdout ahead of the data when it signs in through the browser; they are not rows.
+SNOW_BANNERS = (b"Opening in existing browser session.",)
 
 
 class ExportError(Exception):
@@ -55,12 +61,15 @@ class InvalidFile(Exception):
 
 class Job:
     def __init__(self, kind, entry, metadata_columns):
-        self.kind = kind                      # "event", "idv" or "locations"
+        self.kind = kind                      # "event", "idv", "locations" or "landing"
         self.name = entry["source"]           # also the file base name
         self.schema = entry["snowflake_schema"]
-        self.table = self.name.upper()
-        self.has_occurred_at = kind != "locations"
-        if kind == "event":
+        self.extension = "csv"                # set to the --format by main()
+        self.table = entry["table"] if kind == "landing" else self.name.upper()
+        self.has_occurred_at = kind not in ("locations", "landing")
+        if kind == "landing":
+            self.expected_columns = []        # raw landing table: only a non-empty, parseable CSV is checked
+        elif kind == "event":
             self.expected_columns = list(metadata_columns)
         elif kind == "idv":
             self.expected_columns = list(conv.IDV_STATUS_COLUMNS)
@@ -69,15 +78,36 @@ class Job:
 
     @property
     def filename(self):
-        return self.name + ".csv"
+        return f"{self.name}.{self.extension}"
 
 
-def build_jobs(mapping, include, exclude, with_idv):
+def build_jobs(mapping, exclude, with_idv, tables=None):
     """The tables to export, chosen with the converter's own selection (same names, same defaults)."""
-    jobs = []
-    for kind, entry in conv.select_tasks(mapping, include, exclude, with_idv):
-        jobs.append(Job(kind, entry, mapping["metadata_sources"]))
+    landing = mapping["landing_events"]
+    if tables:
+        return _jobs_for_tables(mapping, set(tables))
+    # The landing table is export-only: the converter does not know it, so its name never reaches select_tasks.
+    chosen = conv.select_tasks(mapping, [], [n for n in exclude if n != landing["source"]], with_idv)
+    jobs = [Job(kind, entry, mapping["metadata_sources"]) for kind, entry in chosen]
+    if landing["source"] not in exclude:
+        jobs.append(Job("landing", landing, mapping["metadata_sources"]))
     return jobs
+
+
+def _jobs_for_tables(mapping, tables):
+    """Exactly the named tables, in the default order. A name is a table's source, its Bronze table or a short
+    name; a typo is an error."""
+    entries = mapping["entries"]
+    singles = {mapping["locations"]["source"]: ("locations", mapping["locations"]),
+               mapping["idv"]["source"]: ("idv", mapping["idv"]),
+               mapping["landing_events"]["source"]: ("landing", mapping["landing_events"])}
+    known = {name for entry in entries for name in conv._names_of(entry)} | set(singles)
+    unknown = sorted(tables - known)
+    if unknown:
+        raise conv.ConversionError(f"unknown table name(s) {unknown}; known: {sorted(known)}")
+    chosen = [("event", e) for e in entries if conv._names_of(e) & tables]
+    chosen += [pair for name, pair in singles.items() if name in tables]
+    return [Job(kind, entry, mapping["metadata_sources"]) for kind, entry in chosen]
 
 
 def validate_identifier(label, value, pattern=IDENTIFIER):
@@ -105,16 +135,21 @@ def table_ref(args, job):
     return f"{args.database}.{job.schema}.{job.table}"
 
 
-def snow_command(args, query):
+def snow_command(args, query, fmt="csv"):
     return ["snow", "sql", "-c", args.connection, "--role", args.role, "--warehouse", args.warehouse,
-            "--format", "csv", "-q", query]
+            "--format", fmt, "-q", query]
 
 
 def export_query(args, job):
-    return f"select * from {table_ref(args, job)}{where_clause(job, args.until)}"
+    limit = f" limit {args.limit}" if args.limit else ""
+    return f"select * from {table_ref(args, job)}{where_clause(job, args.until)}{limit}"
 
 
 def count_query(args, job):
+    """The row count the export should produce; with --limit, the rows the capped select returns."""
+    if args.limit:
+        inner = f"select 1 from {table_ref(args, job)}{where_clause(job, args.until)} limit {args.limit}"
+        return f"select count(*) from ({inner})"
     return f"select count(*) from {table_ref(args, job)}{where_clause(job, args.until)}"
 
 
@@ -130,31 +165,60 @@ def safe_stderr_line(text):
 
 
 def _run(command, stdout):
-    try:
-        return subprocess.run(command, stdout=stdout, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
-                              text=True, errors="replace")
-    except FileNotFoundError:
-        raise ExportError("the snow CLI was not found on PATH") from None
+    """Run snow, copying its stdout (bytes) to the open binary file `stdout` without the sign-in banner line
+    that snow prints before the data. Returns an object with returncode and stderr (text)."""
+    with tempfile.TemporaryFile() as err:
+        try:
+            proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=err, stdin=subprocess.DEVNULL)
+        except FileNotFoundError:
+            raise ExportError("the snow CLI was not found on PATH") from None
+        with proc.stdout:
+            first = proc.stdout.readline()
+            if first.rstrip(b"\r\n") not in SNOW_BANNERS:
+                stdout.write(first)
+            shutil.copyfileobj(proc.stdout, stdout)
+        returncode = proc.wait()
+        err.seek(0)
+        return subprocess.CompletedProcess(command, returncode, None, err.read().decode("utf-8", errors="replace"))
 
 
 def run_count(args, job):
     """The row count snow reports for the table (with the same filter as the export)."""
-    with tempfile.TemporaryFile("w+", encoding="utf-8") as out:
+    with tempfile.TemporaryFile("w+b") as out:
         done = _run(snow_command(args, count_query(args, job)), out)
         if done.returncode != 0:
             detail = safe_stderr_line(done.stderr)
             raise ExportError(f"{job.name}: the count query failed (snow exit {done.returncode})"
                               + (f": {detail}" if detail else ""))
         out.seek(0)
-        rows = [r for r in csv.reader(out) if r]
+        rows = [r for r in csv.reader(io.TextIOWrapper(out, encoding="utf-8", errors="replace", newline="")) if r]
     if not rows or len(rows[-1]) != 1 or not rows[-1][0].strip().isdigit():
         raise ExportError(f"{job.name}: the count query did not return a single number")
     return int(rows[-1][0].strip())
 
 
+def _verify_json(path, job):
+    """The row count of a JSON export (a list of row objects); InvalidFile if it is not that or a row lacks a
+    column the converter needs. An empty list has no columns to check."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (ValueError, UnicodeDecodeError) as e:
+        raise InvalidFile(f"{job.name}: not parseable as UTF-8 JSON ({type(e).__name__})") from None
+    if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
+        raise InvalidFile(f"{job.name}: the JSON export is not a list of rows")
+    if data:
+        missing = [c for c in job.expected_columns if c not in data[0]]
+        if missing:
+            raise InvalidFile(f"{job.name}: the rows lack the column(s) {missing} the converter reads")
+    return len(data)
+
+
 def verify_file(path, job):
     """The data rows in a file whose header is the expected one; InvalidFile if it is empty, lacks a column
-    the converter needs, or is not CSV. Counts the way the converter reads the file."""
+    the converter needs, or is not CSV (or JSON, for --format json). Counts the way the converter reads the file."""
+    if job.extension == "json":
+        return _verify_json(path, job)
     try:
         with open(path, newline="", encoding="utf-8") as f:
             reader = csv.reader(f)
@@ -183,10 +247,10 @@ def check_count(args, job, rows):
 
 
 def export_one(args, job):
-    """Export one table to <output-dir>/<name>.csv. Returns (status, rows). The final file appears only
+    """Export one table to <output-dir>/<name>.<format>. Returns (status, rows). The final file appears only
     after snow exits 0, the file parses with the expected header and (unless --no-verify) the count matches."""
     final = os.path.join(args.output_dir, job.filename)
-    if os.path.exists(final) and not args.force:
+    if os.path.exists(final) and not args.force and not args.limit:
         try:
             rows = verify_file(final, job)
             if not args.no_verify:
@@ -199,7 +263,7 @@ def export_one(args, job):
     fd, temp = tempfile.mkstemp(prefix=f".{job.name}.", suffix=".tmp", dir=args.output_dir)
     try:
         with os.fdopen(fd, "wb") as out:
-            done = _run(snow_command(args, export_query(args, job)), out)
+            done = _run(snow_command(args, export_query(args, job), args.format), out)
         if done.returncode != 0:
             detail = safe_stderr_line(done.stderr)
             raise ExportError(f"{job.name}: snow exited {done.returncode}" + (f": {detail}" if detail else ""))
@@ -219,13 +283,10 @@ def export_one(args, job):
 
 def next_step_command(args, jobs, mapping):
     """The converter command that reads exactly the files exported."""
-    exported = {j.name for j in jobs}
+    exported = {j.name for j in jobs} - {mapping["landing_events"]["source"]}   # the converter does not read it
     default_names = {e["source"] for e in mapping["entries"] if e["default"]} | {mapping["locations"]["source"]}
-    include = sorted(exported - default_names - {mapping["idv"]["source"]})
     exclude = sorted(default_names - exported)
     parts = ["python3", "convert_snowflake_extract.py", "--input-dir", shlex.quote(args.output_dir)]
-    if include:
-        parts += ["--include", *include]
     if exclude:
         parts += ["--exclude", *exclude]
     if mapping["idv"]["source"] in exported:
@@ -253,16 +314,23 @@ def _build_parser():
     ap.add_argument("--until", default=None, metavar="'YYYY-MM-DD HH:MM:SS'",
                     help="UTC; export only events with OCCURRED_AT <= this, so every event table is cut at the same "
                          "moment (not applied to locations, which has no OCCURRED_AT)")
-    ap.add_argument("--include", nargs="*", default=[], metavar="NAME",
-                    help="also export these tables, which are off by default (same names as the converter)")
+    ap.add_argument("--format", choices=["csv", "json"], default="csv",
+                    help="file format (default: csv). The converter reads CSV only, so a json export prints no "
+                         "converter command")
+    ap.add_argument("--table", nargs="+", default=None, metavar="NAME",
+                    help="export only these tables (a table's file name without .csv, e.g. locations, "
+                         "id_proofing_inquiries, landing_events); cannot be combined with --exclude")
+    ap.add_argument("--limit", type=int, default=None, metavar="N",
+                    help="export at most N rows per table: a SAMPLE for trying the pipeline, not an extract to convert "
+                         "or load; the files go in a directory of their own")
     ap.add_argument("--exclude", nargs="*", default=[], metavar="NAME", help="do not export these tables")
-    ap.add_argument("--idv", action="store_true", help="also export id_proofing_inquiries (as the converter's --idv)")
+    ap.add_argument("--no-idv", dest="idv", action="store_false",
+                    help="do not export id_proofing_inquiries (exported by default)")
     ap.add_argument("--keep-going", action="store_true", help="after a failed table, continue with the others")
     ap.add_argument("--force", action="store_true", help="export again even if a verified file already exists")
     ap.add_argument("--no-verify", action="store_true",
                     help="skip the count(*) comparison: faster, but a truncated export is no longer detected "
                          "(the header and CSV checks still run)")
-    ap.add_argument("--mapping", default=os.path.join(HERE, "snowflake_extract_mapping.json"))
     return ap
 
 
@@ -278,14 +346,25 @@ def main(argv=None):
             validate_until(args.until)
     except ValueError as e:
         ap.error(str(e))
+    if args.limit is not None and args.limit < 1:
+        ap.error("--limit must be a positive number of rows")
+    if args.table and args.exclude:
+        ap.error("--table selects exactly the named tables; do not combine it with --exclude")
+    sample_marker = os.path.join(args.output_dir, SAMPLE_MARKER)
+    if os.path.isdir(args.output_dir):
+        has_csv = any(f.endswith((".csv", ".json")) for f in os.listdir(args.output_dir))
+        if args.limit and has_csv and not os.path.exists(sample_marker):
+            ap.error("--limit writes a sample and would replace full extract files; use a new --output-dir")
+        if not args.limit and os.path.exists(sample_marker):
+            ap.error(f"--output-dir holds a sample ({SAMPLE_MARKER}); use a new --output-dir for a full export")
     if repo_guard.is_inside_repo(args.output_dir):
         ap.error("--output-dir is inside the repository; the exports hold real patient data and must stay outside it")
     try:
-        mapping, _ = conv.load_config(args.mapping, os.path.join(HERE, "bronze_schema.json"))
-        jobs = build_jobs(mapping, args.include, args.exclude, args.idv)
+        mapping, _ = conv.load_config(os.path.join(HERE, "snowflake_extract_mapping.json"), os.path.join(HERE, "bronze_schema.json"))
+        jobs = build_jobs(mapping, args.exclude, args.idv, args.table)
     except conv.ConversionError as e:
         sys.exit(f"ERROR: {e}")
-    if "consent_saves" in args.include:
+    if any(j.name == "patient_audit_consent_saves" for j in jobs):
         print("WARNING: consent saves hold first names, last names and emails of patients.", file=sys.stderr)
 
     os.makedirs(args.output_dir, mode=0o700, exist_ok=True)
@@ -293,6 +372,13 @@ def main(argv=None):
         print(f"WARNING: {args.output_dir} is readable by other users; the files are 0600 but consider 'chmod 700'.",
               file=sys.stderr)
     args.output_dir = os.path.abspath(args.output_dir)
+    for job in jobs:
+        job.extension = args.format
+    if args.limit:
+        with open(os.path.join(args.output_dir, SAMPLE_MARKER), "w", encoding="utf-8") as marker:
+            marker.write(f"Sample: at most {args.limit} rows per table. Not an extract; do not convert or load.\n")
+        print(f"WARNING: SAMPLE run, at most {args.limit} rows per table; do not convert or load these files.",
+              file=sys.stderr)
 
     print(f"connection: {args.connection}   database: {args.database}   role: {args.role}   "
           f"warehouse: {args.warehouse}")
@@ -327,6 +413,12 @@ def main(argv=None):
         print(f"\n{len(failures)} table(s) failed; fix them, then run the same command again "
               "(verified files are skipped).", file=sys.stderr)
         return 1
+    if args.limit:
+        print(f"\nSample written (at most {args.limit} rows per table); no converter command is printed for a sample.")
+        return 0
+    if args.format != "csv":
+        print(f"\n{args.format} files written; the converter reads CSV only, so there is no converter command.")
+        return 0
     print("\nNext step, from this folder:\n  " + next_step_command(args, jobs, mapping))
     return 0
 
