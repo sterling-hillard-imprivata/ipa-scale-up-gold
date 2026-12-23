@@ -12,7 +12,7 @@ hand for each table. It writes one `<table>.csv` per table (the table name lower
 `activity_demographic_identifications.csv`), which is what the converter below reads. The table list and each table's
 Snowflake schema come from `snowflake_extract_mapping.json`, the file the converter uses, so the two cannot drift apart:
 the default is 24 tables (the 22 the converter converts by default, `id_proofing_inquiries` and `landing_events`); `--exclude <name>` leaves tables out (same names as the
-converter) and `--no-idv` skips `id_proofing_inquiries`. `landing_events.csv` is the raw landing table `LANDING.EVENTS` (export only: the converter does not read it; `--exclude landing_events` skips it). Authentication is the `snow` CLI's own (it may open a browser for
+converter) and `--no-idv` skips `id_proofing_inquiries`. `landing_events.csv` holds the rows of `LANDING.EVENTS` for the Kafka topics the gold views read, as the columns of the ClickHouse `patient_secure.raw_events` table (`kafka_topic`, `kafka_partition`, `kafka_offset`, `kafka_timestamp`, `raw`; the topic list is in the mapping). It is export only: the converter does not read it; `--exclude landing_events` skips it. Authentication is the `snow` CLI's own (it may open a browser for
 SSO); the script never handles a password or token. Install and configure `snow` first.
 
 **The files are real patient data** (names, emails, dates of birth, patient ids). They are kept outside the repository
@@ -50,8 +50,8 @@ For `PS_DB_INTEGRATION` the command it runs per table is
   Snowflake returns first, not a representative sample.
 - **Why `--until`.** The tables are exported one after another, which can take hours, while events keep arriving.
   Without `--until` the files are not one snapshot. `--until` adds `where OCCURRED_AT <= '<timestamp>'` to every event
-  table. It is not applied to `locations`, which has no `OCCURRED_AT`, nor to `landing_events`, whose columns have not been
-  confirmed.
+  table. It is not applied to `locations`, which has no `OCCURRED_AT`, and for `landing_events` it cuts on the Kafka
+  `CreateTime` instead.
 - **Safe writes.** Each file is written under a hidden temporary name and renamed only after `snow` exited 0, the output
   parses as CSV and its header has the columns the converter reads. A failed or empty export leaves no file. The run
   stops at the first failed table unless `--keep-going`; the exit code is non-zero if any table failed.
@@ -65,6 +65,35 @@ For `PS_DB_INTEGRATION` the command it runs per table is
   (the next `snow` call opens the browser again) and run the same command.
 - **Next step.** The run ends with the converter command for the exported files, for example
   `python3 convert_snowflake_extract.py --input-dir <dir>`; then follow the runbook below. Delete the CSVs when done.
+
+## Loading the landing events into `raw_events`
+
+`landing_events.csv` (from the export above) holds the Kafka messages of the topics the gold views read, as the columns of
+`patient_secure.raw_events`. A plain `load_snowflake_extract.py` run loads it as it is, without converting it, whenever the
+file is in `--input-dir`; `--exclude landing_events` leaves it out, and `--tables raw_events` loads it on its own. It uses the
+same connection (`CH_HOST`, `CH_USER`, `CH_PASSWORD_FILE`), `--dry-run`, `--yes` and `--allow-nonempty` as the Bronze
+tables. The user needs `INSERT, SELECT` on `patient_secure.raw_events` and `SHOW COLUMNS` (or `SELECT`) so the column check
+can read it.
+
+```
+python3 load_snowflake_extract.py --input-dir <export dir> --dry-run                         # every table in the export, sends nothing
+python3 load_snowflake_extract.py --input-dir <export dir> --yes                             # the real load, raw_events last
+python3 load_snowflake_extract.py --input-dir <export dir> --exclude landing_events --yes    # Bronze tables only
+python3 load_snowflake_extract.py --input-dir <export dir> --tables raw_events --yes         # raw_events only
+```
+
+- **When it is loaded:** by default (no `--tables`) when the file is there. A run with `--tables` naming other tables, a
+  `--overlap`/`--from`/`--until` run, and a `--limit` sample directory leave it out and print a line saying so.
+- **When it is checked:** the file (header, rows per topic) and the server's table (columns, rows already there per topic)
+  are checked first, before any conversion. The load comes last, after the Bronze tables.
+- **Not an event table:** it has no event time, so it cannot be combined with `--overlap`, `--from` or `--until` (load it in a
+  run of its own), and there is no fingerprint. `--limit-rows` and `--checks-up-to-extract-end` do not apply to it.
+- **The check:** `raw_events` is a `ReplacingMergeTree` on (`kafka_topic`, `kafka_partition`, `kafka_offset`), so loading
+  the same rows again leaves one row per message once ClickHouse has merged the parts. After the load the driver counts per
+  topic with `FINAL`: a topic that was empty must hold exactly the file's rows, and a topic that already held rows at least
+  the file's. A table that already holds rows for these topics needs `--allow-nonempty`, and a `--limit` sample directory
+  (it holds `SAMPLE.txt`) needs `--allow-sample`.
+- **Not yet checked against a real server:** that ClickHouse's `JSON` column takes the `raw` text unchanged.
 
 ## Loading the Snowflake extracts into Bronze
 

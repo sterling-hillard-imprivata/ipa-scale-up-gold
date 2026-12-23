@@ -67,8 +67,9 @@ class Job:
         self.extension = "csv"                # set to the --format by main()
         self.table = entry["table"] if kind == "landing" else self.name.upper()
         self.has_occurred_at = kind not in ("locations", "landing")
+        self.entry = entry
         if kind == "landing":
-            self.expected_columns = []        # raw landing table: only a non-empty, parseable CSV is checked
+            self.expected_columns = list(entry["columns"])
         elif kind == "event":
             self.expected_columns = list(metadata_columns)
         elif kind == "idv":
@@ -127,8 +128,29 @@ def validate_until(value):
     return value
 
 
+TOPIC = re.compile(r"[A-Za-z0-9._-]+")
+
+
 def where_clause(job, until):
+    if job.kind == "landing":
+        topics = job.entry["topics"]
+        if not topics or not all(TOPIC.fullmatch(t) for t in topics):
+            raise ExportError(f"{job.name}: the topic list in the mapping is empty or has an unsafe name")
+        topic_list = ", ".join(f"'{t}'" for t in topics)
+        conditions = [f"{job.entry['topic_expression']} in ({topic_list})"]
+        if until:
+            until_ms = int(datetime.datetime.strptime(until, "%Y-%m-%d %H:%M:%S")
+                           .replace(tzinfo=datetime.timezone.utc).timestamp() * 1000)
+            conditions.append(f"{job.entry['created_at_ms']} <= {until_ms}")
+        return " where " + " and ".join(conditions)
     return f" where OCCURRED_AT <= '{until}'" if until and job.has_occurred_at else ""
+
+
+def select_list(job):
+    """`*` for the extract tables; for the landing table the columns the ClickHouse raw_events table takes."""
+    if job.kind != "landing":
+        return "*"
+    return ", ".join(f'{expression} as "{name}"' for name, expression in job.entry["columns"].items())
 
 
 def table_ref(args, job):
@@ -142,7 +164,7 @@ def snow_command(args, query, fmt="csv"):
 
 def export_query(args, job):
     limit = f" limit {args.limit}" if args.limit else ""
-    return f"select * from {table_ref(args, job)}{where_clause(job, args.until)}{limit}"
+    return f"select {select_list(job)} from {table_ref(args, job)}{where_clause(job, args.until)}{limit}"
 
 
 def count_query(args, job):
