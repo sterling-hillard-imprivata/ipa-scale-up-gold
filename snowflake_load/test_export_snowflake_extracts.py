@@ -122,7 +122,7 @@ class Base(unittest.TestCase):
             drop.append("locations")
         if "landing_events" not in keep:
             drop.append("landing_events")
-        return ["--exclude", *drop]
+        return ["--exclude", *drop] + ([] if "id_proofing_inquiries" in keep else ["--no-idv"])
 
     def files(self):
         return sorted(os.listdir(self.out)) if os.path.isdir(self.out) else []
@@ -205,10 +205,10 @@ class TestTableList(Base):
         with self.assertRaises(conv.ConversionError):
             exp.build_jobs(m, ["no_such_table"], [], False)
 
-    def test_full_default_run_exports_twenty_three_files_and_prints_the_next_step(self):
+    def test_full_default_run_exports_twenty_four_files_and_prints_the_next_step(self):
         code, out, _ = self.run_main()
         self.assertEqual(code, 0)
-        self.assertEqual(len(self.files()), 23)
+        self.assertEqual(len(self.files()), 24)
         self.assertIn("python3 convert_snowflake_extract.py --input-dir " + self.out, out)
         self.assertNotIn("--exclude", out.split("Next step")[1])
 
@@ -359,7 +359,7 @@ class TestKeepGoing(Base):
         self.set_stub(fail="PATIENT_AUDIT_CREATIONS")
         code, out, err = self.run_main("--keep-going")
         self.assertEqual(code, 1)
-        self.assertEqual(len(self.files()), 22)
+        self.assertEqual(len(self.files()), 23)
         self.assertNotIn("patient_audit_creations.csv", self.files())
         self.assertIn("1 table(s) failed", err)
         self.assertIn("FAILED", out)

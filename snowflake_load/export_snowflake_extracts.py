@@ -262,7 +262,8 @@ def _build_parser():
     ap.add_argument("--include", nargs="*", default=[], metavar="NAME",
                     help="also export these tables, which are off by default (same names as the converter)")
     ap.add_argument("--exclude", nargs="*", default=[], metavar="NAME", help="do not export these tables")
-    ap.add_argument("--idv", action="store_true", help="also export id_proofing_inquiries (as the converter's --idv)")
+    ap.add_argument("--idv", action=argparse.BooleanOptionalAction, default=True,
+                    help="export id_proofing_inquiries (default: yes; --no-idv skips it)")
     ap.add_argument("--keep-going", action="store_true", help="after a failed table, continue with the others")
     ap.add_argument("--force", action="store_true", help="export again even if a verified file already exists")
     ap.add_argument("--no-verify", action="store_true",

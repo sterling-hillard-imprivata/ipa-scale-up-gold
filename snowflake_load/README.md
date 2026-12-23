@@ -11,9 +11,8 @@ it drives lives in `../common/load_clickhouse.py`. Synthetic data generation is 
 hand for each table. It writes one `<table>.csv` per table (the table name lower-cased, with underscores, for example
 `activity_demographic_identifications.csv`), which is what the converter below reads. The table list and each table's
 Snowflake schema come from `snowflake_extract_mapping.json`, the file the converter uses, so the two cannot drift apart:
-the default is the 22 tables the converter converts by default; `--include <name>` / `--exclude <name>` work as in the
-converter (`--idv` adds `id_proofing_inquiries`). It also exports the raw landing table `LANDING.EVENTS` as
-`landing_events.csv` (export only: the converter does not read it; `--exclude landing_events` skips it). Authentication is the `snow` CLI's own (it may open a browser for
+the default is 24 tables (the 22 the converter converts by default, `id_proofing_inquiries` and `landing_events`); `--include <name>` / `--exclude <name>` work as in the
+converter, and `--no-idv` skips `id_proofing_inquiries`. `landing_events.csv` is the raw landing table `LANDING.EVENTS` (export only: the converter does not read it; `--exclude landing_events` skips it). Authentication is the `snow` CLI's own (it may open a browser for
 SSO); the script never handles a password or token. Install and configure `snow` first.
 
 **The files are real patient data** (names, emails, dates of birth, patient ids). They are kept outside the repository
