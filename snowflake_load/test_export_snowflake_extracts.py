@@ -37,6 +37,8 @@ mapping = json.load(open(os.environ["STUB_MAPPING"]))
 SECRET = "{SECRET}"
 def listed(name):
     return [t for t in os.environ.get(name, "").split(",") if t]
+if os.environ.get("STUB_BANNER"):
+    print("Opening in existing browser session.")
 table = query.split(" from ")[1].split(" ")[0].split(".")[-1]
 rows = int(os.environ.get("STUB_ROWS", "3"))
 if query.startswith("select count(*)"):
@@ -251,6 +253,15 @@ class TestTableList(Base):
         self.assertEqual(self.files(), ["locations.csv"])
         code, _, _ = self.run_main("--format", "parquet", "--table", "locations")
         self.assertEqual(code, 2)
+
+    def test_the_snow_sign_in_banner_is_not_part_of_the_file(self):
+        for fmt in ("csv", "json"):
+            shutil.rmtree(self.out, True)
+            self.set_stub(banner=1)
+            code, _, _ = self.run_main("--format", fmt, *self.only("locations"))
+            self.assertEqual(code, 0, fmt)
+            with open(os.path.join(self.out, f"locations.{fmt}"), encoding="utf-8") as f:
+                self.assertNotIn("Opening in existing browser session", f.read())
 
     def test_table_exports_exactly_the_named_tables(self):
         code, out, _ = self.run_main("--table", "landing_events", "locations", "consent_saves")

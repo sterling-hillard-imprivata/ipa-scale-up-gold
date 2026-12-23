@@ -19,9 +19,11 @@ only table names, column names, row counts, sizes and seconds.
 import argparse
 import csv
 import datetime
+import io
 import json
 import os
 import re
+import shutil
 import shlex
 import subprocess
 import sys
@@ -41,6 +43,8 @@ CONNECTION = re.compile(r"[A-Za-z0-9_-]+")
 UNTIL = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}")
 STDERR_LIMIT = 200
 SAMPLE_MARKER = "SAMPLE.txt"
+# Lines the snow CLI prints to stdout ahead of the data when it signs in through the browser; they are not rows.
+SNOW_BANNERS = (b"Opening in existing browser session.",)
 
 
 class ExportError(Exception):
@@ -161,23 +165,33 @@ def safe_stderr_line(text):
 
 
 def _run(command, stdout):
-    try:
-        return subprocess.run(command, stdout=stdout, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
-                              text=True, errors="replace")
-    except FileNotFoundError:
-        raise ExportError("the snow CLI was not found on PATH") from None
+    """Run snow, copying its stdout (bytes) to the open binary file `stdout` without the sign-in banner line
+    that snow prints before the data. Returns an object with returncode and stderr (text)."""
+    with tempfile.TemporaryFile() as err:
+        try:
+            proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=err, stdin=subprocess.DEVNULL)
+        except FileNotFoundError:
+            raise ExportError("the snow CLI was not found on PATH") from None
+        with proc.stdout:
+            first = proc.stdout.readline()
+            if first.rstrip(b"\r\n") not in SNOW_BANNERS:
+                stdout.write(first)
+            shutil.copyfileobj(proc.stdout, stdout)
+        returncode = proc.wait()
+        err.seek(0)
+        return subprocess.CompletedProcess(command, returncode, None, err.read().decode("utf-8", errors="replace"))
 
 
 def run_count(args, job):
     """The row count snow reports for the table (with the same filter as the export)."""
-    with tempfile.TemporaryFile("w+", encoding="utf-8") as out:
+    with tempfile.TemporaryFile("w+b") as out:
         done = _run(snow_command(args, count_query(args, job)), out)
         if done.returncode != 0:
             detail = safe_stderr_line(done.stderr)
             raise ExportError(f"{job.name}: the count query failed (snow exit {done.returncode})"
                               + (f": {detail}" if detail else ""))
         out.seek(0)
-        rows = [r for r in csv.reader(out) if r]
+        rows = [r for r in csv.reader(io.TextIOWrapper(out, encoding="utf-8", errors="replace", newline="")) if r]
     if not rows or len(rows[-1]) != 1 or not rows[-1][0].strip().isdigit():
         raise ExportError(f"{job.name}: the count query did not return a single number")
     return int(rows[-1][0].strip())
