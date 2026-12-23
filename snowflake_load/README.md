@@ -66,6 +66,24 @@ For `PS_DB_INTEGRATION` the command it runs per table is
 - **Next step.** The run ends with the converter command for the exported files, for example
   `python3 convert_snowflake_extract.py --input-dir <dir>`; then follow the runbook below. Delete the CSVs when done.
 
+## Loading the landing events into `raw_events`
+
+`landing_events.csv` (from the export above) holds the Kafka messages of the topics the gold views read, as the columns of
+`patient_secure.raw_events`. `load_raw_events.py` checks the file and the server's table, then loads it with
+`common/load_clickhouse.py`. The connection comes from the same `CH_HOST`, `CH_USER` and `CH_PASSWORD_FILE` as below; the
+user needs `INSERT, SELECT` on `patient_secure.raw_events` and `SHOW COLUMNS` (or `SELECT`) so the column check can read it.
+
+```
+python3 load_raw_events.py --input-dir <export dir> --dry-run     # checks the file and the table, sends nothing
+python3 load_raw_events.py --input-dir <export dir> --yes         # the real load
+```
+
+`raw_events` is a `ReplacingMergeTree` on (`kafka_topic`, `kafka_partition`, `kafka_offset`), so loading the same rows again
+leaves one row per message once ClickHouse has merged the parts. The script counts per topic with `FINAL` before and after
+the load: a topic that was empty must then hold exactly the file's rows, and a topic that already held rows at least the
+file's. A table that already holds rows for these topics needs `--allow-nonempty`, and a `--limit` sample directory needs
+`--allow-sample`. Not yet checked against a real server: that ClickHouse's `JSON` column takes the `raw` text unchanged.
+
 ## Loading the Snowflake extracts into Bronze
 
 `convert_snowflake_extract.py` turns the event-level CSV extracts of the Snowflake dev tables into

@@ -35,6 +35,9 @@ import urllib.parse
 import urllib.request
 from typing import NamedTuple
 
+# A single CSV field can hold a whole event (raw_events.raw); the csv module stops at 128 KB by default.
+csv.field_size_limit(1 << 30)
+
 # Tables that live outside the --database (kept in step with TABLE_DATABASES in table_generators.py;
 # SQL files already carry the database in their INSERT statements).
 _TABLE_DATABASES = {"idv_proofing_events_silver_mv": "icp_idv"}

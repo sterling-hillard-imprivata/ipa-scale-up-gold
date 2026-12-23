@@ -120,6 +120,26 @@ class TestLoaderRequests(unittest.TestCase):
         load_clickhouse.load_file(self.sql_file([_insert(1, "a")]), 1, conn, "d", False)
         self.assertNotIn("input_format_csv_trim_whitespaces", Paths.seen[0])
 
+    def test_a_csv_field_larger_than_the_csv_default_limit_loads(self):
+        class Quiet(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        conn = load_clickhouse.Connection("127.0.0.1", self.serve(Quiet), "u", "p", False, timeout=5)
+        csv_file = tempfile.NamedTemporaryFile(suffix=".csv.gz", delete=False)
+        self.addCleanup(os.unlink, csv_file.name)
+        csv_file.close()
+        with gzip.open(csv_file.name, "wt", encoding="utf-8", newline="") as f:
+            csv.writer(f).writerows([["kafka_topic", "raw"], ["t", "x" * 200_000]])   # default limit is 131072
+        rows, _ = load_clickhouse._load_csv_file(csv_file.name, "raw_events", 50_000, conn, "d", False)
+        self.assertEqual(rows, 1)
+
     def test_a_server_that_never_answers_ends_in_an_error_not_a_hang(self):
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
