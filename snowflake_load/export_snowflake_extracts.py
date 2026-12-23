@@ -42,7 +42,6 @@ IDENTIFIER = re.compile(r"[A-Za-z0-9_]+")
 CONNECTION = re.compile(r"[A-Za-z0-9_-]+")
 UNTIL = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}")
 STDERR_LIMIT = 200
-SAMPLE_MARKER = "SAMPLE.txt"
 # Lines the snow CLI prints to stdout ahead of the data when it signs in through the browser; they are not rows.
 SNOW_BANNERS = (b"Opening in existing browser session.",)
 
@@ -128,13 +127,10 @@ def validate_until(value):
     return value
 
 
-TOPIC = re.compile(r"[A-Za-z0-9._-]+")
-
-
 def where_clause(job, until):
     if job.kind == "landing":
         topics = job.entry["topics"]
-        if not topics or not all(TOPIC.fullmatch(t) for t in topics):
+        if not topics or not all(repo_guard.TOPIC_NAME.fullmatch(t) for t in topics):
             raise ExportError(f"{job.name}: the topic list in the mapping is empty or has an unsafe name")
         topic_list = ", ".join(f"'{t}'" for t in topics)
         conditions = [f"{job.entry['topic_expression']} in ({topic_list})"]
@@ -372,13 +368,13 @@ def main(argv=None):
         ap.error("--limit must be a positive number of rows")
     if args.table and args.exclude:
         ap.error("--table selects exactly the named tables; do not combine it with --exclude")
-    sample_marker = os.path.join(args.output_dir, SAMPLE_MARKER)
+    sample_marker = os.path.join(args.output_dir, repo_guard.SAMPLE_MARKER)
     if os.path.isdir(args.output_dir):
         has_csv = any(f.endswith((".csv", ".json")) for f in os.listdir(args.output_dir))
         if args.limit and has_csv and not os.path.exists(sample_marker):
             ap.error("--limit writes a sample and would replace full extract files; use a new --output-dir")
         if not args.limit and os.path.exists(sample_marker):
-            ap.error(f"--output-dir holds a sample ({SAMPLE_MARKER}); use a new --output-dir for a full export")
+            ap.error(f"--output-dir holds a sample ({repo_guard.SAMPLE_MARKER}); use a new --output-dir for a full export")
     if repo_guard.is_inside_repo(args.output_dir):
         ap.error("--output-dir is inside the repository; the exports hold real patient data and must stay outside it")
     try:
@@ -397,7 +393,7 @@ def main(argv=None):
     for job in jobs:
         job.extension = args.format
     if args.limit:
-        with open(os.path.join(args.output_dir, SAMPLE_MARKER), "w", encoding="utf-8") as marker:
+        with open(os.path.join(args.output_dir, repo_guard.SAMPLE_MARKER), "w", encoding="utf-8") as marker:
             marker.write(f"Sample: at most {args.limit} rows per table. Not an extract; do not convert or load.\n")
         print(f"WARNING: SAMPLE run, at most {args.limit} rows per table; do not convert or load these files.",
               file=sys.stderr)

@@ -84,6 +84,7 @@ Exceptions and where each is raised
 
 import argparse
 import collections
+import contextlib
 import csv
 import gzip
 import json
@@ -107,6 +108,7 @@ import fingerprint  # noqa: E402
 import load_clickhouse  # noqa: E402
 import convert_snowflake_extract as converter  # noqa: E402
 import dump_bronze_schema  # noqa: E402
+import repo_guard  # noqa: E402
 from convert_snowflake_extract import mask  # noqa: E402
 
 
@@ -1258,22 +1260,18 @@ def run_plain(args, settings: dict, conn) -> Optional[tuple]:
 # ---------------------------------------------------------------------------
 # raw_events: the landing events, loaded as they were exported
 #
-# `--tables raw_events` loads <input-dir>/landing_events.csv (written by export_snowflake_extracts.py with the
-# columns of patient_secure.raw_events) without converting it. It has no event time, so the overlap options,
-# the fingerprint and --checks-up-to-extract-end do not apply. raw_events is a ReplacingMergeTree on
-# (kafka_topic, kafka_partition, kafka_offset): the same message loaded twice becomes one row once ClickHouse
-# has merged the parts, so the checks count per topic with FINAL, and a topic that was empty must hold exactly
-# the file's rows.
+# landing_events.csv (from export_snowflake_extracts.py) already has the columns of patient_secure.raw_events, so it
+# is loaded without converting it. It has no event time, so there is no window, overlap or fingerprint. raw_events
+# is a ReplacingMergeTree: a message loaded twice becomes one row after a merge, so the checks count per topic
+# with FINAL.
 # ---------------------------------------------------------------------------
-
-csv.field_size_limit(1 << 30)      # raw holds a whole event
 
 RAW_EVENTS = "raw_events"
 RAW_EVENTS_FILE = "landing_events.csv"
 RAW_EVENTS_COLUMNS = ["kafka_topic", "kafka_partition", "kafka_offset", "kafka_timestamp", "raw"]
 # What the server's table must have (ingest_ts is filled by its default).
 RAW_EVENTS_TABLE_COLUMNS = frozenset(RAW_EVENTS_COLUMNS) | {"ingest_ts"}
-SAMPLE_MARKER = "SAMPLE.txt"
+RAW_EVENTS_NAMES = (RAW_EVENTS, "landing_events")      # --exclude takes either
 
 
 @dataclass
@@ -1307,7 +1305,7 @@ def read_raw_events_file(path: str) -> tuple:
 
 
 def _topic_list(topics) -> str:
-    if not all(re.fullmatch(r"[A-Za-z0-9._-]+", topic) for topic in topics):
+    if not all(repo_guard.TOPIC_NAME.fullmatch(topic) for topic in topics):
         raise DriverError(f"{RAW_EVENTS_FILE} holds a topic name with unexpected characters")
     return ", ".join(f"'{topic}'" for topic in topics)
 
@@ -1335,40 +1333,54 @@ def check_raw_events_table(conn) -> None:
         raise DriverError(f"{DATABASE}.{RAW_EVENTS} lacks the column(s) {missing}")
 
 
-RAW_EVENTS_NAMES = (RAW_EVENTS, "landing_events")       # --exclude takes either
+def _holds_sample(args) -> bool:
+    """True when --input-dir is a --limit sample (it has the exporter's marker) and --allow-sample was not given."""
+    return os.path.exists(os.path.join(args.input_dir, repo_guard.SAMPLE_MARKER)) and not args.allow_sample
 
 
-def choose_raw_events(args, window) -> bool:
-    """Whether this run loads raw_events. `--tables raw_events` asks for it. A run without --tables loads it
-    when the exporter's landing_events.csv is in --input-dir, unless --exclude names it; a run with --tables
-    or a window never loads it by default. Takes the raw_events names out of --exclude (the converter does not
-    know them) and prints a line when the file is there but left out."""
+@dataclass
+class RawEventsChoice:
+    load: bool          # raw_events is loaded in this run
+    only: bool          # ... and nothing else is (--tables raw_events alone)
+    tables: list        # --tables without raw_events: what the converter and the Bronze load get
+    exclude: list       # --exclude without the raw_events names, which the converter does not know
+    note: str = ""      # why landing_events.csv is in --input-dir but left out
+
+
+def choose_raw_events(args, window) -> RawEventsChoice:
+    """Decide whether this run loads raw_events. `--tables raw_events` asks for it; a run without --tables loads it
+    when landing_events.csv is in --input-dir, unless --exclude names it. Changes nothing in `args`."""
     excluded = any(name in RAW_EVENTS_NAMES for name in args.exclude)
-    args.exclude = [name for name in args.exclude if name not in RAW_EVENTS_NAMES]
+    exclude = [name for name in args.exclude if name not in RAW_EVENTS_NAMES]
     named = RAW_EVENTS in (args.tables or [])
+    tables = [name for name in args.tables if name != RAW_EVENTS] if args.tables else args.tables
     if named and excluded:
         raise DriverError(f"{RAW_EVENTS} is both in --tables and in --exclude")
+    if named and (args.overlap or window.given):
+        raise DriverError(f"{RAW_EVENTS} has no event time, so it cannot be loaded with --overlap, --from or --until; "
+                          f"load it in a run of its own: --tables {RAW_EVENTS}")
     if named:
-        return True
+        return RawEventsChoice(True, not tables, tables, exclude)
+
     present = bool(args.input_dir) and os.path.exists(os.path.join(args.input_dir, RAW_EVENTS_FILE))
     if not present or excluded or args.tables:
-        return False
+        return RawEventsChoice(False, False, tables, exclude)
+    left_out = f"{RAW_EVENTS_FILE} is in {args.input_dir} but is not loaded: "
     if args.overlap or window.given:
-        print(f"{RAW_EVENTS_FILE} is in {args.input_dir} but is not loaded: {RAW_EVENTS} has no event time, so it "
-              f"cannot be loaded with --overlap, --from or --until. Load it on its own: --tables {RAW_EVENTS}")
-        return False
-    if os.path.exists(os.path.join(args.input_dir, SAMPLE_MARKER)) and not args.allow_sample:
-        print(f"{RAW_EVENTS_FILE} is in {args.input_dir} but is not loaded: the directory holds a sample "
-              f"({SAMPLE_MARKER}); add --allow-sample to load it")
-        return False
-    return True
+        note = left_out + f"{RAW_EVENTS} has no event time, so it cannot be loaded with --overlap, --from or --until. " \
+                          f"Load it on its own: --tables {RAW_EVENTS}"
+    elif _holds_sample(args):
+        note = left_out + f"the directory holds a sample ({repo_guard.SAMPLE_MARKER}); add --allow-sample to load it"
+    else:
+        return RawEventsChoice(True, False, tables, exclude)
+    return RawEventsChoice(False, False, tables, exclude, note)
 
 
 def prepare_raw_events(args, conn) -> RawEventsPlan:
     """Check the file and the server's table and print the plan. Runs before any conversion. Sends nothing."""
-    if os.path.exists(os.path.join(args.input_dir, SAMPLE_MARKER)) and not args.allow_sample:
-        raise DriverError(f"{args.input_dir} holds a sample ({SAMPLE_MARKER}), not a full export; add --allow-sample "
-                          "to load it anyway")
+    if _holds_sample(args):
+        raise DriverError(f"{args.input_dir} holds a sample ({repo_guard.SAMPLE_MARKER}), not a full export; add "
+                          "--allow-sample to load it anyway")
     path = os.path.join(args.input_dir, RAW_EVENTS_FILE)
     per_topic, total = read_raw_events_file(path)
     if not total:
@@ -1395,21 +1407,21 @@ def check_raw_events_loaded(plan: RawEventsPlan, after: dict) -> None:
         raise DriverError("the table does not hold what the file held:\n  " + "\n  ".join(problems))
 
 
-def _raw_events_work_dir(plan: RawEventsPlan) -> str:
-    """A private directory holding the file gzipped under the name common/load_clickhouse.py loads."""
-    work_dir = tempfile.mkdtemp(prefix="raw-events-")
-    with open(plan.path, "rb") as source, gzip.open(os.path.join(work_dir, f"{RAW_EVENTS}__landing.csv.gz"), "wb") as target:
-        shutil.copyfileobj(source, target)
-    return work_dir
+@contextlib.contextmanager
+def _gzipped_copy(plan: RawEventsPlan):
+    """A private directory holding the file gzipped under the name common/load_clickhouse.py loads; removed after.
+    Level 1: the loader reads it straight back, so speed matters more than size."""
+    with tempfile.TemporaryDirectory(prefix="raw-events-") as work_dir:
+        target_path = os.path.join(work_dir, f"{RAW_EVENTS}__landing.csv.gz")
+        with open(plan.path, "rb") as source, gzip.open(target_path, "wb", compresslevel=1) as target:
+            shutil.copyfileobj(source, target)
+        yield work_dir
 
 
 def dry_run_raw_events(settings: dict, plan: RawEventsPlan) -> None:
     """Let the loader parse the file without sending it."""
-    work_dir = _raw_events_work_dir(plan)
-    try:
+    with _gzipped_copy(plan) as work_dir:
         result = _run_loader(settings, work_dir, RAW_EVENTS, dry_run=True)
-    finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
     if result.returncode != 0:
         raise DriverError(f"the loader could not read {RAW_EVENTS_FILE}: {_error_summary(result.stdout + result.stderr)}")
     print(f"{RAW_EVENTS}: the loader parsed {plan.total:,} rows")
@@ -1418,16 +1430,24 @@ def dry_run_raw_events(settings: dict, plan: RawEventsPlan) -> None:
 def load_raw_events(settings: dict, conn, plan: RawEventsPlan, position: int, total_tables: int) -> float:
     """Load the file into raw_events and check the per-topic counts. Returns the seconds taken."""
     started = time.monotonic()
-    work_dir = _raw_events_work_dir(plan)
-    try:
+    with _gzipped_copy(plan) as work_dir:
         _insert_table(settings, work_dir, RAW_EVENTS, _progress_label(position, total_tables, RAW_EVENTS), plan.total,
                       f"Rerunning is safe (copies of one message merge into one row): rerun with --tables {RAW_EVENTS} "
                       "--allow-nonempty.")
-    finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
     check_raw_events_loaded(plan, raw_events_counts(conn, plan.per_topic))
     print(f"{RAW_EVENTS}: every topic holds the rows of the file ({plan.total:,} rows)")
     return time.monotonic() - started
+
+
+def load_raw_events_step(args, settings: dict, conn, plan: RawEventsPlan, results: list) -> None:
+    """A dry run only lets the loader parse the file; a real run loads it and adds its row to `results`."""
+    if args.dry_run:
+        dry_run_raw_events(settings, plan)
+        return
+    _require_yes(args)
+    position = len(results) + 1
+    seconds = load_raw_events(settings, conn, plan, position, position)
+    results.append((RAW_EVENTS, plan.total, seconds))
 
 
 # ---------------------------------------------------------------------------
@@ -1450,47 +1470,39 @@ def run(args, env: dict) -> None:
     window = check_options(args)
     settings = _connection_settings(env, args)
     delete_settings = _delete_settings(env, settings) if args.delete else None
-    named_raw = RAW_EVENTS in (args.tables or [])
-    wants_raw = choose_raw_events(args, window)
-    if wants_raw and not args.input_dir:
-        raise DriverError(f"--input-dir is required to load {RAW_EVENTS} (it holds {RAW_EVENTS_FILE})")
-    if not wants_raw and not args.reuse_converted and not args.input_dir:
-        raise DriverError("--input-dir is required unless --reuse-converted is given")
-    if named_raw and (args.overlap or window.given):
-        raise DriverError(f"{RAW_EVENTS} has no event time, so it cannot be loaded with --overlap, --from or --until; "
-                          f"load it in a run of its own: --tables {RAW_EVENTS}")
+    raw = choose_raw_events(args, window)
+    if raw.note:
+        print(raw.note)
+    if not args.input_dir:
+        if raw.load:
+            raise DriverError(f"--input-dir is required to load {RAW_EVENTS} (it holds {RAW_EVENTS_FILE})")
+        if not args.reuse_converted:
+            raise DriverError("--input-dir is required unless --reuse-converted is given")
     if any(name in args.include for name in CONSENT_SAVE_NAMES):
         print("WARNING: consent saves hold first names, last names and emails of patients.", file=sys.stderr)
     conn = load_clickhouse.Connection(settings["host"], settings["port"], settings["user"],
                                       settings["password"], settings["secure"])
 
-    raw_plan = None
-    if wants_raw:
-        args.tables = [t for t in (args.tables or []) if t != RAW_EVENTS]     # the rest are converted tables
-        raw_plan = prepare_raw_events(args, conn)                     # cheap checks first, before any conversion
-        if named_raw and not args.tables:
-            if args.dry_run:
-                dry_run_raw_events(settings, raw_plan)
-                print("\ndry run: the file parses and the table checks passed. Nothing was sent.")
-                return
-            _require_yes(args)
-            seconds = load_raw_events(settings, conn, raw_plan, 1, 1)
-            _print_final([(RAW_EVENTS, raw_plan.total, seconds)], args.input_dir)
-            return
+    raw_plan = prepare_raw_events(args, conn) if raw.load else None     # cheap checks first, before any conversion
+    if raw.only:
+        results = []
+        load_raw_events_step(args, settings, conn, raw_plan, results)
+        if args.dry_run:
+            print("\ndry run: the file parses and the table checks passed. Nothing was sent.")
+        else:
+            _print_final(results, args.input_dir)
+        return
 
+    bronze_args = argparse.Namespace(**{**vars(args), "tables": raw.tables, "exclude": raw.exclude})
     if args.overlap or window.given:
-        outcome = run_windowed(args, settings, delete_settings, conn, window)
+        outcome = run_windowed(bronze_args, settings, delete_settings, conn, window)
         deleted = args.overlap == OVERLAP_REPLACE
     else:
-        outcome = run_plain(args, settings, conn) or (None, None)
+        outcome = run_plain(bronze_args, settings, conn) or (None, None)
         deleted = False
     results, work_dir = outcome
     if raw_plan is not None:
-        if args.dry_run:
-            dry_run_raw_events(settings, raw_plan)
-        else:
-            seconds = load_raw_events(settings, conn, raw_plan, len(results) + 1, len(results) + 1)
-            results.append((RAW_EVENTS, raw_plan.total, seconds))
+        load_raw_events_step(args, settings, conn, raw_plan, results)
     if results is not None:
         _print_final(results, work_dir, deleted=deleted)
 
@@ -1509,7 +1521,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dry-run", action="store_true",
                     help="preflight, a trial conversion and a parse of the converted files; sends nothing")
     ap.add_argument("--allow-sample", action="store_true",
-                    help=f"load a --limit sample directory (one with {SAMPLE_MARKER}) into {RAW_EVENTS}")
+                    help=f"load a --limit sample directory (one with {repo_guard.SAMPLE_MARKER}) into {RAW_EVENTS}")
     ap.add_argument("--allow-nonempty", action="store_true",
                     help="load into a table that already has rows (a rerun would duplicate them)")
     ap.add_argument("--checks-up-to-extract-end", action="store_true",
