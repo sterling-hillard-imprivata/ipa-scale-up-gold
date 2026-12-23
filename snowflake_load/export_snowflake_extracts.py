@@ -293,7 +293,6 @@ def _build_parser():
     ap.add_argument("--no-verify", action="store_true",
                     help="skip the count(*) comparison: faster, but a truncated export is no longer detected "
                          "(the header and CSV checks still run)")
-    ap.add_argument("--mapping", default=os.path.join(HERE, "snowflake_extract_mapping.json"))
     return ap
 
 
@@ -323,7 +322,7 @@ def main(argv=None):
     if repo_guard.is_inside_repo(args.output_dir):
         ap.error("--output-dir is inside the repository; the exports hold real patient data and must stay outside it")
     try:
-        mapping, _ = conv.load_config(args.mapping, os.path.join(HERE, "bronze_schema.json"))
+        mapping, _ = conv.load_config(os.path.join(HERE, "snowflake_extract_mapping.json"), os.path.join(HERE, "bronze_schema.json"))
         jobs = build_jobs(mapping, args.exclude, args.idv, args.table)
     except conv.ConversionError as e:
         sys.exit(f"ERROR: {e}")
