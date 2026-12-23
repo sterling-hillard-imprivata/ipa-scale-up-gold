@@ -39,6 +39,7 @@ IDENTIFIER = re.compile(r"[A-Za-z0-9_]+")
 CONNECTION = re.compile(r"[A-Za-z0-9_-]+")
 UNTIL = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}")
 STDERR_LIMIT = 200
+SAMPLE_MARKER = "SAMPLE.txt"
 
 
 class ExportError(Exception):
@@ -74,9 +75,11 @@ class Job:
         return self.name + ".csv"
 
 
-def build_jobs(mapping, include, exclude, with_idv):
+def build_jobs(mapping, include, exclude, with_idv, tables=None):
     """The tables to export, chosen with the converter's own selection (same names, same defaults)."""
     landing = mapping["landing_events"]
+    if tables:
+        return _jobs_for_tables(mapping, set(tables))
     # The landing table is export-only: the converter does not know it, so its name never reaches select_tasks.
     chosen = conv.select_tasks(mapping, [n for n in include if n != landing["source"]],
                                [n for n in exclude if n != landing["source"]], with_idv)
@@ -84,6 +87,22 @@ def build_jobs(mapping, include, exclude, with_idv):
     if landing["source"] not in exclude:
         jobs.append(Job("landing", landing, mapping["metadata_sources"]))
     return jobs
+
+
+def _jobs_for_tables(mapping, tables):
+    """Exactly the named tables, in the default order. A name is a table's source, its Bronze table or a short
+    name (as for --include); a typo is an error."""
+    entries = mapping["entries"]
+    singles = {mapping["locations"]["source"]: ("locations", mapping["locations"]),
+               mapping["idv"]["source"]: ("idv", mapping["idv"]),
+               mapping["landing_events"]["source"]: ("landing", mapping["landing_events"])}
+    known = {name for entry in entries for name in conv._names_of(entry)} | set(singles)
+    unknown = sorted(tables - known)
+    if unknown:
+        raise conv.ConversionError(f"unknown table name(s) {unknown}; known: {sorted(known)}")
+    chosen = [("event", e) for e in entries if conv._names_of(e) & tables]
+    chosen += [pair for name, pair in singles.items() if name in tables]
+    return [Job(kind, entry, mapping["metadata_sources"]) for kind, entry in chosen]
 
 
 def validate_identifier(label, value, pattern=IDENTIFIER):
@@ -117,10 +136,15 @@ def snow_command(args, query):
 
 
 def export_query(args, job):
-    return f"select * from {table_ref(args, job)}{where_clause(job, args.until)}"
+    limit = f" limit {args.limit}" if args.limit else ""
+    return f"select * from {table_ref(args, job)}{where_clause(job, args.until)}{limit}"
 
 
 def count_query(args, job):
+    """The row count the export should produce; with --limit, the rows the capped select returns."""
+    if args.limit:
+        inner = f"select 1 from {table_ref(args, job)}{where_clause(job, args.until)} limit {args.limit}"
+        return f"select count(*) from ({inner})"
     return f"select count(*) from {table_ref(args, job)}{where_clause(job, args.until)}"
 
 
@@ -192,7 +216,7 @@ def export_one(args, job):
     """Export one table to <output-dir>/<name>.csv. Returns (status, rows). The final file appears only
     after snow exits 0, the file parses with the expected header and (unless --no-verify) the count matches."""
     final = os.path.join(args.output_dir, job.filename)
-    if os.path.exists(final) and not args.force:
+    if os.path.exists(final) and not args.force and not args.limit:
         try:
             rows = verify_file(final, job)
             if not args.no_verify:
@@ -259,6 +283,12 @@ def _build_parser():
     ap.add_argument("--until", default=None, metavar="'YYYY-MM-DD HH:MM:SS'",
                     help="UTC; export only events with OCCURRED_AT <= this, so every event table is cut at the same "
                          "moment (not applied to locations, which has no OCCURRED_AT)")
+    ap.add_argument("--table", nargs="+", default=None, metavar="NAME",
+                    help="export only these tables (same names as --include, also locations, id_proofing_inquiries "
+                         "and landing_events); cannot be combined with --include or --exclude")
+    ap.add_argument("--limit", type=int, default=None, metavar="N",
+                    help="export at most N rows per table: a SAMPLE for trying the pipeline, not an extract to convert "
+                         "or load; the files go in a directory of their own")
     ap.add_argument("--include", nargs="*", default=[], metavar="NAME",
                     help="also export these tables, which are off by default (same names as the converter)")
     ap.add_argument("--exclude", nargs="*", default=[], metavar="NAME", help="do not export these tables")
@@ -285,11 +315,22 @@ def main(argv=None):
             validate_until(args.until)
     except ValueError as e:
         ap.error(str(e))
+    if args.limit is not None and args.limit < 1:
+        ap.error("--limit must be a positive number of rows")
+    if args.table and (args.include or args.exclude):
+        ap.error("--table selects exactly the named tables; do not combine it with --include or --exclude")
+    sample_marker = os.path.join(args.output_dir, SAMPLE_MARKER)
+    if os.path.isdir(args.output_dir):
+        has_csv = any(f.endswith(".csv") for f in os.listdir(args.output_dir))
+        if args.limit and has_csv and not os.path.exists(sample_marker):
+            ap.error("--limit writes a sample and would replace full extract files; use a new --output-dir")
+        if not args.limit and os.path.exists(sample_marker):
+            ap.error(f"--output-dir holds a sample ({SAMPLE_MARKER}); use a new --output-dir for a full export")
     if repo_guard.is_inside_repo(args.output_dir):
         ap.error("--output-dir is inside the repository; the exports hold real patient data and must stay outside it")
     try:
         mapping, _ = conv.load_config(args.mapping, os.path.join(HERE, "bronze_schema.json"))
-        jobs = build_jobs(mapping, args.include, args.exclude, args.idv)
+        jobs = build_jobs(mapping, args.include, args.exclude, args.idv, args.table)
     except conv.ConversionError as e:
         sys.exit(f"ERROR: {e}")
     if "consent_saves" in args.include:
@@ -300,6 +341,11 @@ def main(argv=None):
         print(f"WARNING: {args.output_dir} is readable by other users; the files are 0600 but consider 'chmod 700'.",
               file=sys.stderr)
     args.output_dir = os.path.abspath(args.output_dir)
+    if args.limit:
+        with open(os.path.join(args.output_dir, SAMPLE_MARKER), "w", encoding="utf-8") as marker:
+            marker.write(f"Sample: at most {args.limit} rows per table. Not an extract; do not convert or load.\n")
+        print(f"WARNING: SAMPLE run, at most {args.limit} rows per table; do not convert or load these files.",
+              file=sys.stderr)
 
     print(f"connection: {args.connection}   database: {args.database}   role: {args.role}   "
           f"warehouse: {args.warehouse}")
@@ -334,6 +380,9 @@ def main(argv=None):
         print(f"\n{len(failures)} table(s) failed; fix them, then run the same command again "
               "(verified files are skipped).", file=sys.stderr)
         return 1
+    if args.limit:
+        print(f"\nSample written (at most {args.limit} rows per table); no converter command is printed for a sample.")
+        return 0
     print("\nNext step, from this folder:\n  " + next_step_command(args, jobs, mapping))
     return 0
 

@@ -37,6 +37,12 @@ For `PS_DB_INTEGRATION` the command it runs per table is
 (`PS_REFERENCE_DATA.LOCATIONS` for locations, `LANDING.EVENTS` for landing events). `--role` and `--warehouse` can be changed; `--connection`, `--role`,
 `--warehouse` and `--database` accept letters, digits and `_` only (the connection also `-`).
 
+- **Trying it on a sample.** `--table <name> ...` exports only the named tables (same names as `--include`, plus
+  `locations`, `id_proofing_inquiries` and `landing_events`); it cannot be combined with `--include` or `--exclude`.
+  `--limit N` exports at most N rows per table and checks the count against that cap. A `--limit` run is a sample: it
+  prints a warning, writes `SAMPLE.txt` in the output directory, prints no converter command, and its directory can never
+  be used for a full export (or the other way round). Use a new `--output-dir` for it. The rows are whichever ones
+  Snowflake returns first, not a representative sample.
 - **Why `--until`.** The tables are exported one after another, which can take hours, while events keep arriving.
   Without `--until` the files are not one snapshot. `--until` adds `where OCCURRED_AT <= '<timestamp>'` to every event
   table. It is not applied to `locations`, which has no `OCCURRED_AT`, nor to `landing_events`, whose columns have not been

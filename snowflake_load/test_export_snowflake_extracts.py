@@ -205,6 +205,50 @@ class TestTableList(Base):
         with self.assertRaises(conv.ConversionError):
             exp.build_jobs(m, ["no_such_table"], [], False)
 
+    def test_table_exports_exactly_the_named_tables(self):
+        code, out, _ = self.run_main("--table", "landing_events", "locations", "consent_saves")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.files(), ["landing_events.csv", "locations.csv", "patient_audit_consent_saves.csv"])
+
+    def test_table_rejects_a_typo_and_include_or_exclude(self):
+        code, _, _ = self.run_main("--table", "no_such_table")
+        self.assertIn("unknown table", str(code))
+        code, _, err = self.run_main("--table", "locations", "--exclude", "landing_events")
+        self.assertEqual(code, 2)
+        self.assertIn("do not combine", err)
+
+    def test_limit_caps_the_export_and_the_count_and_writes_a_sample_marker(self):
+        code, out, err = self.run_main("--limit", "5", "--table", "locations")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.export_calls()[0][-1], "select * from PS_DB_INTEGRATION.PS_REFERENCE_DATA.LOCATIONS limit 5")
+        self.assertIn("SAMPLE", err)
+        self.assertIn("SAMPLE.txt", os.listdir(self.out))
+        self.assertNotIn("convert_snowflake_extract.py", out)
+
+    def test_limit_works_with_until_and_the_count_matches_the_cap(self):
+        self.run_main("--limit", "5", "--until", "2026-11-17 09:00:00", "--table", "activity_identifications")
+        queries = [c[-1] for c in self.calls()]
+        self.assertIn("select * from PS_DB_INTEGRATION.BUSINESS.ACTIVITY_IDENTIFICATIONS "
+                      "where OCCURRED_AT <= '2026-11-17 09:00:00' limit 5", queries)
+        self.assertIn("select count(*) from (select 1 from PS_DB_INTEGRATION.BUSINESS.ACTIVITY_IDENTIFICATIONS "
+                      "where OCCURRED_AT <= '2026-11-17 09:00:00' limit 5)", queries)
+
+    def test_limit_must_be_positive(self):
+        code, _, err = self.run_main("--limit", "0", "--table", "locations")
+        self.assertEqual(code, 2)
+        self.assertIn("--limit", err)
+
+    def test_a_sample_and_a_full_export_never_share_a_directory(self):
+        self.run_main("--limit", "5", "--table", "locations")
+        code, _, err = self.run_main("--table", "locations")
+        self.assertEqual(code, 2)
+        self.assertIn("holds a sample", err)
+        shutil.rmtree(self.out)
+        self.run_main("--table", "locations")
+        code, _, err = self.run_main("--limit", "5", "--table", "locations")
+        self.assertEqual(code, 2)
+        self.assertIn("would replace full extract files", err)
+
     def test_full_default_run_exports_twenty_four_files_and_prints_the_next_step(self):
         code, out, _ = self.run_main()
         self.assertEqual(code, 0)
