@@ -69,17 +69,21 @@ For `PS_DB_INTEGRATION` the command it runs per table is
 ## Loading the landing events into `raw_events`
 
 `landing_events.csv` (from the export above) holds the Kafka messages of the topics the gold views read, as the columns of
-`patient_secure.raw_events`. `load_snowflake_extract.py --tables raw_events` loads it as it is, without converting it, with
-the same connection (`CH_HOST`, `CH_USER`, `CH_PASSWORD_FILE`), `--dry-run`, `--yes` and `--allow-nonempty` as the Bronze
+`patient_secure.raw_events`. A plain `load_snowflake_extract.py` run loads it as it is, without converting it, whenever the
+file is in `--input-dir`; `--exclude landing_events` leaves it out, and `--tables raw_events` loads it on its own. It uses the
+same connection (`CH_HOST`, `CH_USER`, `CH_PASSWORD_FILE`), `--dry-run`, `--yes` and `--allow-nonempty` as the Bronze
 tables. The user needs `INSERT, SELECT` on `patient_secure.raw_events` and `SHOW COLUMNS` (or `SELECT`) so the column check
 can read it.
 
 ```
-python3 load_snowflake_extract.py --input-dir <export dir> --tables raw_events --dry-run   # checks the file and the table, sends nothing
-python3 load_snowflake_extract.py --input-dir <export dir> --tables raw_events --yes       # the real load
-python3 load_snowflake_extract.py --input-dir <export dir> --tables raw_events patient_audit_events --yes   # with Bronze tables
+python3 load_snowflake_extract.py --input-dir <export dir> --dry-run                         # every table in the export, sends nothing
+python3 load_snowflake_extract.py --input-dir <export dir> --yes                             # the real load, raw_events last
+python3 load_snowflake_extract.py --input-dir <export dir> --exclude landing_events --yes    # Bronze tables only
+python3 load_snowflake_extract.py --input-dir <export dir> --tables raw_events --yes         # raw_events only
 ```
 
+- **When it is loaded:** by default (no `--tables`) when the file is there. A run with `--tables` naming other tables, a
+  `--overlap`/`--from`/`--until` run, and a `--limit` sample directory leave it out and print a line saying so.
 - **When it is checked:** the file (header, rows per topic) and the server's table (columns, rows already there per topic)
   are checked first, before any conversion. The load comes last, after the Bronze tables.
 - **Not an event table:** it has no event time, so it cannot be combined with `--overlap`, `--from` or `--until` (load it in a

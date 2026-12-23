@@ -54,7 +54,7 @@ class Base(unittest.TestCase):
                 mock.patch.object(drv, "_run_loader", return_value=result) as loader, \
                 contextlib.redirect_stdout(out):
             try:
-                drv.main(["--input-dir", self.tmp, "--tables", *tables, *argv], env=ENV)
+                drv.main(["--input-dir", self.tmp, *(["--tables", *tables] if tables else []), *argv], env=ENV)
                 code = 0
             except SystemExit as e:
                 code = str(e.code)
@@ -193,6 +193,70 @@ class TestRun(Base):
             with self.assertRaises(SystemExit) as caught:
                 drv.main(["--tables", "raw_events", "--reuse-converted", "--work-dir", self.tmp], env=ENV)
         self.assertIn("--input-dir is required", str(caught.exception.code))
+
+
+class TestLoadedByDefault(Base):
+    """A run without --tables loads raw_events when landing_events.csv is in --input-dir."""
+    def plain(self, *argv, remove_file=False, tables=None, **kw):
+        seen = {}
+
+        def fake_plain(args, settings, conn):
+            seen.update(tables=args.tables, exclude=list(args.exclude))
+            return [("patient_audit_events", 5, 1.0)], "/work"
+        if remove_file:
+            os.unlink(os.path.join(self.tmp, "landing_events.csv"))
+        with mock.patch.object(drv, "run_plain", side_effect=fake_plain):
+            code, out, loader = self.run_main(*argv, tables=tables, **kw)
+        return code, out, loader, seen
+
+    def test_it_loads_after_the_converted_tables(self):
+        code, out, loader, seen = self.plain("--yes")
+        self.assertEqual(code, 0)
+        self.assertFalse(seen["tables"])                      # every converted table, as before
+        self.assertIn("[2/2] raw_events", out)
+        loader.assert_called_once()
+
+    def test_exclude_landing_events_or_raw_events_leaves_it_out_and_hides_the_name_from_the_converter(self):
+        for name in ("landing_events", "raw_events"):
+            code, out, loader, seen = self.plain("--yes", "--exclude", name)
+            self.assertEqual(code, 0)
+            self.assertEqual(seen["exclude"], [])
+            loader.assert_not_called()
+            self.assertNotIn("landing_events.csv:", out)
+
+    def test_other_excludes_still_reach_the_converter(self):
+        _, _, _, seen = self.plain("--yes", "--exclude", "locations", "landing_events")
+        self.assertEqual(seen["exclude"], ["locations"])
+
+    def test_without_the_file_nothing_changes(self):
+        code, _, loader, _ = self.plain("--yes", remove_file=True)
+        self.assertEqual(code, 0)
+        loader.assert_not_called()
+
+    def test_naming_other_tables_loads_only_those(self):
+        code, _, loader, seen = self.plain("--yes", tables=("patient_audit_events",))
+        self.assertEqual(code, 0)
+        loader.assert_not_called()
+
+    def test_a_window_leaves_it_out_with_a_note(self):
+        with mock.patch.object(drv, "run_windowed", return_value=([("patient_audit_events", 5, 1.0)], "/work")):
+            code, out, loader = self.run_main("--yes", "--from", "2026-01-01 00:00:00", "--until",
+                                              "2026-01-02 00:00:00", tables=None)
+        self.assertEqual(code, 0)
+        self.assertIn("is not loaded", out)
+        loader.assert_not_called()
+
+    def test_a_sample_directory_leaves_it_out_with_a_note(self):
+        self.write("sample", "SAMPLE.txt")
+        code, out, loader, _ = self.plain("--yes")
+        self.assertEqual(code, 0)
+        self.assertIn("holds a sample", out)
+        loader.assert_not_called()
+
+    def test_naming_it_and_excluding_it_is_an_error(self):
+        code, _, _ = self.run_main("--yes", "--exclude", "landing_events")
+        self.assertIn("both in --tables and in --exclude", code)
+
 
 
 if __name__ == "__main__":

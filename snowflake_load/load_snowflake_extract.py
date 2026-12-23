@@ -13,8 +13,9 @@ in the process list or printed:
     python3 load_snowflake_extract.py --input-dir <extracts> --dry-run     # preflight + trial, sends nothing
     python3 load_snowflake_extract.py --input-dir <extracts> --yes         # the real load
 
-The landing events (landing_events.csv from the exporter) load into patient_secure.raw_events with
---tables raw_events, unconverted; see the README section "Loading the landing events into raw_events".
+The landing events (landing_events.csv from the exporter) load into patient_secure.raw_events, unconverted, whenever
+the file is in --input-dir (--exclude landing_events leaves it out; --tables raw_events loads it alone); see the
+README section "Loading the landing events into raw_events".
 
 Overlap with rows ClickHouse already holds (--overlap skip|replace, --from, --until) is described in the
 README section "Overlap with data already in ClickHouse"; replace deletes rows and uses a separate user
@@ -1334,6 +1335,35 @@ def check_raw_events_table(conn) -> None:
         raise DriverError(f"{DATABASE}.{RAW_EVENTS} lacks the column(s) {missing}")
 
 
+RAW_EVENTS_NAMES = (RAW_EVENTS, "landing_events")       # --exclude takes either
+
+
+def choose_raw_events(args, window) -> bool:
+    """Whether this run loads raw_events. `--tables raw_events` asks for it. A run without --tables loads it
+    when the exporter's landing_events.csv is in --input-dir, unless --exclude names it; a run with --tables
+    or a window never loads it by default. Takes the raw_events names out of --exclude (the converter does not
+    know them) and prints a line when the file is there but left out."""
+    excluded = any(name in RAW_EVENTS_NAMES for name in args.exclude)
+    args.exclude = [name for name in args.exclude if name not in RAW_EVENTS_NAMES]
+    named = RAW_EVENTS in (args.tables or [])
+    if named and excluded:
+        raise DriverError(f"{RAW_EVENTS} is both in --tables and in --exclude")
+    if named:
+        return True
+    present = bool(args.input_dir) and os.path.exists(os.path.join(args.input_dir, RAW_EVENTS_FILE))
+    if not present or excluded or args.tables:
+        return False
+    if args.overlap or window.given:
+        print(f"{RAW_EVENTS_FILE} is in {args.input_dir} but is not loaded: {RAW_EVENTS} has no event time, so it "
+              f"cannot be loaded with --overlap, --from or --until. Load it on its own: --tables {RAW_EVENTS}")
+        return False
+    if os.path.exists(os.path.join(args.input_dir, SAMPLE_MARKER)) and not args.allow_sample:
+        print(f"{RAW_EVENTS_FILE} is in {args.input_dir} but is not loaded: the directory holds a sample "
+              f"({SAMPLE_MARKER}); add --allow-sample to load it")
+        return False
+    return True
+
+
 def prepare_raw_events(args, conn) -> RawEventsPlan:
     """Check the file and the server's table and print the plan. Runs before any conversion. Sends nothing."""
     if os.path.exists(os.path.join(args.input_dir, SAMPLE_MARKER)) and not args.allow_sample:
@@ -1420,12 +1450,13 @@ def run(args, env: dict) -> None:
     window = check_options(args)
     settings = _connection_settings(env, args)
     delete_settings = _delete_settings(env, settings) if args.delete else None
-    wants_raw = RAW_EVENTS in (args.tables or [])
+    named_raw = RAW_EVENTS in (args.tables or [])
+    wants_raw = choose_raw_events(args, window)
     if wants_raw and not args.input_dir:
         raise DriverError(f"--input-dir is required to load {RAW_EVENTS} (it holds {RAW_EVENTS_FILE})")
     if not wants_raw and not args.reuse_converted and not args.input_dir:
         raise DriverError("--input-dir is required unless --reuse-converted is given")
-    if wants_raw and (args.overlap or window.given):
+    if named_raw and (args.overlap or window.given):
         raise DriverError(f"{RAW_EVENTS} has no event time, so it cannot be loaded with --overlap, --from or --until; "
                           f"load it in a run of its own: --tables {RAW_EVENTS}")
     if any(name in args.include for name in CONSENT_SAVE_NAMES):
@@ -1435,9 +1466,9 @@ def run(args, env: dict) -> None:
 
     raw_plan = None
     if wants_raw:
-        args.tables = [t for t in args.tables if t != RAW_EVENTS]     # the rest are converted tables
+        args.tables = [t for t in (args.tables or []) if t != RAW_EVENTS]     # the rest are converted tables
         raw_plan = prepare_raw_events(args, conn)                     # cheap checks first, before any conversion
-        if not args.tables:
+        if named_raw and not args.tables:
             if args.dry_run:
                 dry_run_raw_events(settings, raw_plan)
                 print("\ndry run: the file parses and the table checks passed. Nothing was sent.")
