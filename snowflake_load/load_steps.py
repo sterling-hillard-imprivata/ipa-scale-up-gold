@@ -8,13 +8,15 @@ from typing import Optional
 
 # ch_access first: it puts ../common on sys.path, where load_clickhouse lives.
 from ch_access import (
-    COMMON, DATABASE, DriverError, LOCATIONS, _child_env, _count_rows, _error_summary, table_fingerprint,
+    COMMON, DATABASE, DriverError, count_rows, environment_without_secrets, error_summary,
+    table_fingerprint,
 )
+from conversion_report import LOCATIONS
 
 import convert_snowflake_extract as converter
 import fingerprint
 
-def _progress_label(position: int, total: int, table: str) -> str:
+def progress_label(position: int, total: int, table: str) -> str:
     """'[4/7] activity_events': the prefix of every progress line of a table."""
     return f"[{position}/{total}] {table}"
 
@@ -23,7 +25,7 @@ def _progress_label(position: int, total: int, table: str) -> str:
 # Loading one table
 # ---------------------------------------------------------------------------
 
-def _run_loader(settings: dict, work_dir: str, table: str, dry_run: bool) -> subprocess.CompletedProcess:
+def run_loader(settings: dict, work_dir: str, table: str, dry_run: bool) -> subprocess.CompletedProcess:
     """Run common/load_clickhouse.py for one table of `work_dir`, capturing its output."""
     command = [sys.executable, os.path.join(COMMON, "load_clickhouse.py"), "--host", settings["host"],
                "--port", str(settings["port"]), "--user", settings["user"], "--database", DATABASE,
@@ -33,23 +35,23 @@ def _run_loader(settings: dict, work_dir: str, table: str, dry_run: bool) -> sub
     if dry_run:
         command.append("--dry-run")
     # The password reaches the loader through the environment it already reads, never through arguments.
-    child_env = _child_env()
+    child_env = environment_without_secrets()
     child_env["CH_PASSWORD"] = settings["password"]
     return subprocess.run(command, capture_output=True, text=True, env=child_env)
 
 
-def _insert_table(settings: dict, work_dir: str, table: str, label: str, rows: int,
+def insert_table(settings: dict, work_dir: str, table: str, label: str, rows: int,
                   recovery: Optional[str]) -> None:
     """Run the loader for `table` and print its progress. Raises DriverError if it fails; the table may then
     hold some of its rows."""
     print(f"{label}: loading {rows:,} rows")
-    result = _run_loader(settings, work_dir, table, dry_run=False)
+    result = run_loader(settings, work_dir, table, dry_run=False)
     # The loader prints file names, event types and row counts. Its error lines can carry ClickHouse's text.
     progress = [line for line in result.stdout.splitlines() if "ERROR" not in line]
     print("\n".join(progress))
     if result.returncode != 0:
         raise DriverError(
-            f"loading {table} failed partway: {_error_summary(result.stdout + result.stderr)}\n"
+            f"loading {table} failed partway: {error_summary(result.stdout + result.stderr)}\n"
             f"{table} may be partially loaded. " + (recovery or
             f"Do not rerun blindly: an admin must run "
             f"TRUNCATE TABLE {DATABASE}.{table}, then rerun with --tables {table} "
@@ -66,9 +68,9 @@ def _count_mismatch_advice(table: str, rows_before: int) -> str:
             f"--tables {table}.")
 
 
-def _check_row_count(conn, table: str, label: str, expected: int, rows_before: int, recovery: Optional[str],
+def check_row_count(conn, table: str, label: str, expected: int, rows_before: int, recovery: Optional[str],
                      upto_ms: Optional[int] = None) -> None:
-    after = _count_rows(conn, table, upto_ms)
+    after = count_rows(conn, table, upto_ms)
     loaded = after - rows_before
     if loaded != expected:
         bound = ""
@@ -113,29 +115,29 @@ def load_table(settings: dict, conn, work_dir: str, table: str, label: str, expe
     with the same limit."""
     started = time.monotonic()
     if upto_ms is not None:
-        rows_before = _count_rows(conn, table, upto_ms)
+        rows_before = count_rows(conn, table, upto_ms)
         print(f"{label}: the checks count events up to {converter.format_ms(upto_ms)}, the newest among the "
               "converted rows; newer rows (a live sink) are left out")
     fingerprint_before = table_fingerprint(conn, table, upto_ms)
-    _insert_table(settings, work_dir, table, label, expected, recovery)
-    _check_row_count(conn, table, label, expected, rows_before, recovery, upto_ms)
+    insert_table(settings, work_dir, table, label, expected, recovery)
+    check_row_count(conn, table, label, expected, rows_before, recovery, upto_ms)
     _check_fingerprint(conn, table, label, expected_fp, fingerprint_before, rows_before, recovery, upto_ms)
     return time.monotonic() - started
 
 
-def _dry_run_checks(settings: dict, conn, work_dir: str, tables: list, expected_fp: dict) -> None:
+def dry_run_checks(settings: dict, conn, work_dir: str, tables: list, expected_fp: dict) -> None:
     """Without sending anything: run the fingerprint query on every table (a missing SELECT shows up here, not
     after the load) and let the loader parse the converted files."""
     for table in tables:
         table_fingerprint(conn, table)
         print(f"{table}: fingerprint query ran; expecting {expected_fp[table].values['count']:,} rows")
-        result = _run_loader(settings, work_dir, table, dry_run=True)
+        result = run_loader(settings, work_dir, table, dry_run=True)
         if result.returncode != 0:
             raise DriverError(f"the loader could not read the converted files of {table}: "
-                              f"{_error_summary(result.stdout + result.stderr)}")
+                              f"{error_summary(result.stdout + result.stderr)}")
 
 
-def _require_yes(args) -> None:
+def require_yes(args) -> None:
     if not args.yes:
         raise DriverError("this sends real patient data to the server above. Read the plan, then rerun "
                           "with --yes (and --reuse-converted to skip converting again).")

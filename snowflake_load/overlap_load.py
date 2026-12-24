@@ -11,13 +11,14 @@ from typing import Optional
 
 # ch_access first: it puts ../common on sys.path, where load_clickhouse lives.
 from ch_access import (
-    CLICKHOUSE_ACCESS_DENIED, DATABASE, DriverError, HERE, IDV_TABLE, LOCATIONS, _count_rows,
-    _error_summary, _matches, _query, check_schema, earliest_event, preflight, rows_in_window,
+    CLICKHOUSE_ACCESS_DENIED, DATABASE, DriverError, HERE, check_schema, contains_any, count_rows,
+    earliest_event, error_summary, preflight, rows_in_window, run_query,
 )
 from conversion_report import (
-    EVENT_TABLES, _narrow_to_requested_tables, _read_report, convert_extract, ordered, read_conversion,
+    EVENT_TABLES, IDV_TABLE, LOCATIONS, convert_extract, narrow_to_requested_tables, ordered,
+    read_conversion, read_report,
 )
-from load_steps import _dry_run_checks, _progress_label, _require_yes, load_table
+from load_steps import dry_run_checks, load_table, progress_label, require_yes
 
 import convert_snowflake_extract as converter
 import load_clickhouse
@@ -253,7 +254,7 @@ def print_window_counts(window: Window, events: list, state: ServerState) -> Non
 #                                            tables, check_delete_grants,
 #                                            delete_window (each checks again; the
 #                                            table name comes from EVENT_TABLES)
-#  6. the delete is a different user, with   _delete_settings (run before any       test_replace_refuses_to_start_without_a_distinct_delete_user,
+#  6. the delete is a different user, with   delete_user_settings (run before any       test_replace_refuses_to_start_without_a_distinct_delete_user,
 #     ALTER DELETE only; --delete without    connection is opened), and the        test_delete_without_the_delete_user_is_refused_before_anything_is_read,
 #     that user is refused up front          grants on the server                  test_the_loader_user_cannot_delete_and_the_delete_user_can
 #  7. a table whose replacement has no row   _refuse_empty_replacements            test_replace_refuses_a_table_with_no_replacement_rows_before_any_delete
@@ -307,12 +308,12 @@ def _refuse_empty_replacements(args, tables: list, state: ServerState, expected:
 def check_delete_grants(delete_conn, tables: list) -> str:
     """Connect as the delete user and check it may ALTER DELETE on each table, before anything is deleted.
     Returns the delete user's name. CHECK GRANT answers 1 when the current user holds the privilege."""
-    user = _query(delete_conn, "SELECT currentUser()")
+    user = run_query(delete_conn, "SELECT currentUser()")
     for table in tables:
         if table not in EVENT_TABLES:
             raise DriverError(f"{table} is not one of the event tables a replace may delete from; nothing was "
                               "deleted (an internal safeguard: report this)")
-        if _query(delete_conn, f"CHECK GRANT ALTER DELETE ON {DATABASE}.{table}") != "1":
+        if run_query(delete_conn, f"CHECK GRANT ALTER DELETE ON {DATABASE}.{table}") != "1":
             raise DriverError(f"the delete user {user} lacks ALTER DELETE on {DATABASE}.{table}; an admin must "
                               f"GRANT ALTER DELETE ON {DATABASE}.{table} TO {user}")
     return user
@@ -337,10 +338,10 @@ def delete_window(conn, delete_conn, table: str, window: Window, user: str, labe
         delete_conn.query(statement, DATABASE)
     except RuntimeError as error:
         text = str(error)
-        if _matches(text, CLICKHOUSE_ACCESS_DENIED):
+        if contains_any(text, CLICKHOUSE_ACCESS_DENIED):
             raise DriverError(f"the delete user {user} may not ALTER DELETE on {DATABASE}.{table}; an admin must "
                               f"GRANT ALTER DELETE ON {DATABASE}.{table} TO {user}") from None
-        raise DriverError(f"the delete on {DATABASE}.{table} failed: {_error_summary(text)}. Run the same command "
+        raise DriverError(f"the delete on {DATABASE}.{table} failed: {error_summary(text)}. Run the same command "
                           f"again for this table (--tables {table}); the delete can be repeated.") from None
     left = rows_in_window(conn, table, window)
     if left:
@@ -411,16 +412,16 @@ def _refuse_unfinished_skip_load(args) -> None:
 # The overlap run: --overlap skip | replace, or --from/--until alone
 # ---------------------------------------------------------------------------
 
-def _choose_tables(args, reuse: bool, work_dir: str) -> tuple:
+def choose_tables(args, reuse: bool, work_dir: str) -> tuple:
     """(tables to handle, in load order; the reused report or None). The tables come from the reused report, or
     from the mapping and --include/--exclude, narrowed by --tables."""
     report = None
     if reuse:
-        report = _read_report(work_dir)
+        report = read_report(work_dir)
         known = sorted({entry["table"] for entry in report} - {IDV_TABLE})
     else:
         known = _selected_tables(args)
-    tables = ordered(_narrow_to_requested_tables(args.tables, known))
+    tables = ordered(narrow_to_requested_tables(args.tables, known))
     if args.overlap == OVERLAP_REPLACE:
         _refuse_tables_outside_the_event_tables([t for t in tables if t != LOCATIONS])
     return tables, report
@@ -484,14 +485,14 @@ def _load_in_window_mode(args, settings: dict, conn, window: Window, work_dir: s
     marker = os.path.join(work_dir, IN_PROGRESS_FILE)
     results = []
     for position, table in enumerate(tables, 1):
-        label = _progress_label(position, len(tables), table)
+        label = progress_label(position, len(tables), table)
         print(f"\n== {table}")
         started = time.monotonic()
         is_event_table = table != LOCATIONS
         rows_before, recovery = state.rows_now[table], None
         if is_event_table and args.overlap == OVERLAP_REPLACE:
             delete_window(conn, delete_access.conn, table, window, delete_access.user, label)
-            rows_before = _count_rows(conn, table)
+            rows_before = count_rows(conn, table)
             recovery = _replace_recovery(table)
         if is_event_table and args.overlap == OVERLAP_SKIP:
             recovery = _skip_recovery(table, state.skip_cuts_ms.get(table), marker)
@@ -537,7 +538,7 @@ def _stop_before_loading(args, settings: dict, conn, window: Window, work_dir: s
     """The three places a windowed run ends without loading: a dry run, a replace without --delete (the
     preview), and a missing --yes outside replace mode (an error). Returns True when the run is over."""
     if args.dry_run:
-        _dry_run_checks(settings, conn, work_dir, tables, expected_fp)
+        dry_run_checks(settings, conn, work_dir, tables, expected_fp)
         print("\ndry run: the files parse, the preflight and the fingerprint query passed. Nothing was sent "
               "and nothing was deleted.")
         return True
@@ -547,7 +548,7 @@ def _stop_before_loading(args, settings: dict, conn, window: Window, work_dir: s
               f"{_real_run_command(args)}")
         return True
     if args.overlap != OVERLAP_REPLACE:      # in replace mode --delete was the go-ahead, given and checked already
-        _require_yes(args)
+        require_yes(args)
     return False
 
 
@@ -559,7 +560,7 @@ def run_windowed(args, settings: dict, delete_settings: Optional[dict], conn, wi
             tempfile.TemporaryDirectory(prefix="snowflake-cuts-") as cuts_dir:
         work_dir = trial_dir if args.dry_run else args.work_dir
         reuse = args.reuse_converted and not args.dry_run
-        tables, report = _choose_tables(args, reuse, work_dir)
+        tables, report = choose_tables(args, reuse, work_dir)
         events = [t for t in tables if t != LOCATIONS]
 
         # Skip must survey ClickHouse first (its cuts feed the converter); replace converts first so the

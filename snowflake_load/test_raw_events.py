@@ -54,7 +54,7 @@ class Base(unittest.TestCase):
         out = io.StringIO()
         result = mock.Mock(returncode=loader_rc, stdout="  loaded\n", stderr="")
         with mock.patch.object(drv.load_clickhouse, "Connection", return_value=server), \
-                mock.patch.object(load_steps, "_run_loader", return_value=result) as loader, \
+                mock.patch.object(load_steps, "run_loader", return_value=result) as loader, \
                 contextlib.redirect_stdout(out):
             try:
                 drv.main(["--input-dir", self.tmp, *(["--tables", *tables] if tables else []), *argv], env=ENV)
@@ -155,7 +155,7 @@ class TestRun(Base):
             seen.update(files=os.listdir(work_dir), dir=work_dir)
             return mock.Mock(returncode=0, stdout="", stderr="")
         with mock.patch.object(drv.load_clickhouse, "Connection", return_value=Server()), \
-                mock.patch.object(load_steps, "_run_loader", side_effect=fake_loader), \
+                mock.patch.object(load_steps, "run_loader", side_effect=fake_loader), \
                 contextlib.redirect_stdout(io.StringIO()):
             drv.main(["--input-dir", self.tmp, "--tables", "raw_events", "--yes"], env=ENV)
         self.assertEqual(seen["files"], ["raw_events__landing.csv.gz"])

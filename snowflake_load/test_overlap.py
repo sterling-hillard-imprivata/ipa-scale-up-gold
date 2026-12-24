@@ -231,9 +231,9 @@ class TestCountMismatchAdvice(unittest.TestCase):
     """The advice after a count mismatch must never tell an admin to TRUNCATE a table that held other rows."""
 
     def check(self, rows_before: int, rows_after: int) -> str:
-        with mock.patch.object(load_steps, "_count_rows", return_value=rows_after):
+        with mock.patch.object(load_steps, "count_rows", return_value=rows_after):
             with self.assertRaises(ch_access.DriverError) as raised:
-                load_steps._check_row_count(None, "activity_events", "[1/1] activity_events", 5, rows_before, None)
+                load_steps.check_row_count(None, "activity_events", "[1/1] activity_events", 5, rows_before, None)
         return str(raised.exception)
 
     def test_an_empty_table_before_the_load_may_be_truncated(self):
@@ -860,7 +860,7 @@ class TestDriverOverlap(unittest.TestCase):
         """A child process environment is visible in the process list of some systems."""
         with mock.patch.dict(os.environ, {"CH_PASSWORD": "a", "CH_PASSWORD_FILE": "b", "CH_DELETE_PASSWORD": "c",
                                           "CH_DELETE_PASSWORD_FILE": "d", "CH_DELETE_USER": "u"}):
-            env = ch_access._child_env()
+            env = ch_access.environment_without_secrets()
         for name in ("CH_PASSWORD", "CH_PASSWORD_FILE", "CH_DELETE_PASSWORD", "CH_DELETE_PASSWORD_FILE"):
             self.assertNotIn(name, env)
         self.assertEqual(env["CH_DELETE_USER"], "u")

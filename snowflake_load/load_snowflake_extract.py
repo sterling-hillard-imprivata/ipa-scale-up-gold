@@ -76,19 +76,19 @@ Exit codes
 Exceptions and where each is raised
 -----------------------------------
     DriverError                every refusal below, always with a message free of data values and secrets:
-        environment            _read_password, _connection_settings, _delete_settings
+        environment            read_password, connection_settings, delete_user_settings
         options                check_options, Window (a malformed or reversed window), run (missing --input-dir)
-        server answers         _query, preflight, check_schema, table_fingerprint, earliest_event, check_delete_grants
-        the conversion         convert_extract, _read_report, expected_fingerprints,
+        server answers         run_query, preflight, check_schema, table_fingerprint, earliest_event, check_delete_grants
+        the conversion         convert_extract, read_report, expected_fingerprints,
                                _refuse_files_the_conversion_did_not_write, check_report_window
-        the plan               _narrow_to_requested_tables, _refuse_tables_that_already_hold_rows,
-                               _require_yes, _refuse_empty_replacements
+        the plan               narrow_to_requested_tables, _refuse_tables_that_already_hold_rows,
+                               require_yes, _refuse_empty_replacements
         delete and load        delete_window, load_table (loader failure, count mismatch, fingerprint
                                mismatch), _refuse_unfinished_skip_load
     converter.ConversionError  raised inside the converter; the driver turns the ones it triggers itself
                                (window_bounds, load_config, select_tasks) into DriverError.
     RuntimeError               raised by load_clickhouse.Connection for any failed request; never allowed to
-                               escape: every call goes through _query or is caught next to the call.
+                               escape: every call goes through run_query or is caught next to the call.
 """
 
 import argparse
@@ -99,12 +99,18 @@ from typing import Optional
 
 # ch_access comes first: it puts ../common on sys.path, where load_clickhouse lives.
 from ch_access import (
-    DriverError, LOCATIONS, _connection_settings, _count_rows, _delete_settings, check_schema, preflight,
+    DriverError, check_schema, connection_settings, count_rows, delete_user_settings, preflight,
 )
-from conversion_report import _narrow_to_requested_tables, _read_report, convert_extract, ordered, read_conversion
-from load_steps import _dry_run_checks, _progress_label, _require_yes, load_table
-from overlap_load import OVERLAP_REPLACE, OVERLAP_SKIP, _choose_tables, check_options, print_plan, run_windowed
-from raw_events_load import RAW_EVENTS, RAW_EVENTS_FILE, choose_raw_events, load_raw_events_step, prepare_raw_events
+from conversion_report import (
+    LOCATIONS, convert_extract, narrow_to_requested_tables, ordered, read_conversion, read_report,
+)
+from load_steps import dry_run_checks, load_table, progress_label, require_yes
+from overlap_load import (
+    OVERLAP_REPLACE, OVERLAP_SKIP, check_options, choose_tables, print_plan, run_windowed,
+)
+from raw_events_load import (
+    RAW_EVENTS, RAW_EVENTS_FILE, choose_raw_events, load_raw_events_step, prepare_raw_events,
+)
 import fingerprint  # noqa: E402
 import load_clickhouse  # noqa: E402
 import repo_guard  # noqa: E402
@@ -126,7 +132,7 @@ def _plain_report(args, work_dir: str) -> list:
     """The report of the files to load: read from the reused work directory, or converted now (a trial of
     DRY_RUN_LIMIT_ROWS rows per file for a dry run without --limit-rows)."""
     if args.reuse_converted and not args.dry_run:
-        report = _read_report(work_dir)
+        report = read_report(work_dir)
         if any(entry.get("window") is not None for entry in report):
             raise DriverError(f"the converted files in {work_dir} were made for an event-time window or with "
                               "skip cuts; give the same --from, --until and --overlap, or convert again "
@@ -155,25 +161,25 @@ def run_plain(args, settings: dict, conn) -> Optional[tuple]:
         work_dir = trial_dir if args.dry_run else args.work_dir
         # The server is checked before the conversion, which can take hours: a missing table, a missing grant
         # or a schema that disagrees with bronze_schema.json must not be found only afterwards.
-        planned, _ = _choose_tables(args, args.reuse_converted and not args.dry_run, work_dir)
+        planned, _ = choose_tables(args, args.reuse_converted and not args.dry_run, work_dir)
         print("\npreflight (no inserts)")
         preflight(conn, planned)
         check_schema(conn, planned)
         report = _plain_report(args, work_dir)
         expected, expected_fp = read_conversion(report, work_dir)
-        tables = ordered(_narrow_to_requested_tables(args.tables, expected))
+        tables = ordered(narrow_to_requested_tables(args.tables, expected))
         expected = {t: expected[t] for t in tables}
 
         # Counted again: the conversion may have taken long enough for the tables to change.
-        rows_now = {t: _count_rows(conn, t) for t in tables}
+        rows_now = {t: count_rows(conn, t) for t in tables}
         print_plan([entry for entry in report if entry["table"] in expected], expected, rows_now)
         _refuse_nonempty_tables(args, tables, rows_now)
 
         if args.dry_run:
-            _dry_run_checks(settings, conn, work_dir, tables, expected_fp)
+            dry_run_checks(settings, conn, work_dir, tables, expected_fp)
             print("\ndry run: the trial files parse, the preflight and the fingerprint query passed. Nothing was sent.")
             return None
-        _require_yes(args)
+        require_yes(args)
 
         print(f"\nloading {len(tables)} tables, one at a time")
         results = []
@@ -182,7 +188,7 @@ def run_plain(args, settings: dict, conn) -> Optional[tuple]:
             upto_ms = None
             if args.checks_up_to_extract_end and table != LOCATIONS:
                 upto_ms = fingerprint.upper_bound_ms(expected_fp[table])
-            seconds = load_table(settings, conn, work_dir, table, _progress_label(position, len(tables), table),
+            seconds = load_table(settings, conn, work_dir, table, progress_label(position, len(tables), table),
                                  expected[table], rows_now[table], expected_fp[table], upto_ms=upto_ms)
             results.append((table, expected[table], seconds))
     return results, work_dir
@@ -206,8 +212,8 @@ def _print_final(results: list, work_dir: str, deleted: bool = False) -> None:
 def run(args, env: dict) -> None:
     """Everything after the arguments are parsed. Raises DriverError."""
     window = check_options(args)
-    settings = _connection_settings(env, args)
-    delete_settings = _delete_settings(env, settings) if args.delete else None
+    settings = connection_settings(env, args)
+    delete_settings = delete_user_settings(env, settings) if args.delete else None
     # Decide first whether raw_events is part of this run.
     raw = choose_raw_events(args, window)
     if raw.note:

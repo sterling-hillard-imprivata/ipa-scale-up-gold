@@ -7,10 +7,14 @@ import sys
 from typing import Optional
 
 # ch_access first: it puts ../common on sys.path, where load_clickhouse lives.
-from ch_access import DriverError, HERE, IDV_TABLE, _child_env
+from ch_access import DriverError, HERE, environment_without_secrets
 
 import convert_snowflake_extract as converter
 import fingerprint
+
+# The two tables that are not event tables.
+LOCATIONS = "locations"            # no event time: never part of a window, never deleted from
+IDV_TABLE = "idv_proofing_events_silver_mv"   # lives in another database; converted on request, never loaded here
 
 # Locations first: it is reference data the event tables are read against. Then the event tables, the
 # large ones (patient audit, activity) before the small. A converted table not listed here (photo_events,
@@ -50,13 +54,13 @@ def convert_extract(args, work_dir: str, limit_rows: Optional[int], window: "Win
         command += ["--until", window.until_text]
     if cuts_path:
         command += ["--cuts-file", cuts_path]
-    result = subprocess.run(command, env=_child_env())
+    result = subprocess.run(command, env=environment_without_secrets())
     if result.returncode != 0:
         raise DriverError("the conversion failed (see its message above); nothing was loaded")
-    return _read_report(work_dir)
+    return read_report(work_dir)
 
 
-def _read_report(work_dir: str) -> list:
+def read_report(work_dir: str) -> list:
     """The converter's conversion-report.json of `work_dir`: one entry per converted file."""
     path = os.path.join(work_dir, REPORT_FILE)
     try:
@@ -115,7 +119,7 @@ def read_conversion(report: list, work_dir: str) -> tuple:
     return expected, expected_fp
 
 
-def _narrow_to_requested_tables(requested, available) -> list:
+def narrow_to_requested_tables(requested, available) -> list:
     """`available` limited to the tables named by --tables (all of them when it is not given). A name that is
     not among them is an error: it would otherwise be skipped silently."""
     if not requested:

@@ -11,9 +11,9 @@ import time
 from dataclasses import dataclass
 
 # ch_access first: it puts ../common on sys.path, where load_clickhouse lives.
-from ch_access import DATABASE, DriverError, _error_summary, _query
+from ch_access import DATABASE, DriverError, error_summary, run_query
 import load_steps
-from load_steps import _insert_table, _progress_label, _require_yes
+from load_steps import insert_table, progress_label, require_yes
 
 import repo_guard
 
@@ -77,7 +77,7 @@ def _topic_list(topics) -> str:
 
 def raw_events_counts(conn, topics) -> dict:
     """Rows per topic in raw_events (FINAL: copies of one offset count once), for the given topics."""
-    text = _query(conn, f"SELECT kafka_topic, count() FROM {DATABASE}.{RAW_EVENTS} FINAL "
+    text = run_query(conn, f"SELECT kafka_topic, count() FROM {DATABASE}.{RAW_EVENTS} FINAL "
                         f"WHERE kafka_topic IN ({_topic_list(topics)}) GROUP BY kafka_topic FORMAT TSV")
     # Each answer line is "<topic><TAB><count>"; a topic with no rows has no line.
     counts = {}
@@ -89,7 +89,7 @@ def raw_events_counts(conn, topics) -> dict:
 
 def check_raw_events_table(conn) -> None:
     """Raises DriverError unless the server's raw_events has the columns the export loads."""
-    names = set(_query(conn, f"SELECT name FROM system.columns WHERE database = '{DATABASE}' "
+    names = set(run_query(conn, f"SELECT name FROM system.columns WHERE database = '{DATABASE}' "
                              f"AND table = '{RAW_EVENTS}' FORMAT TSV").split())
     # No columns at all means the table is missing or this user may not look at it.
     if not names:
@@ -201,9 +201,9 @@ def _gzipped_copy(plan: RawEventsPlan):
 def dry_run_raw_events(settings: dict, plan: RawEventsPlan) -> None:
     """Let the loader parse the file without sending it."""
     with _gzipped_copy(plan) as work_dir:
-        result = load_steps._run_loader(settings, work_dir, RAW_EVENTS, dry_run=True)
+        result = load_steps.run_loader(settings, work_dir, RAW_EVENTS, dry_run=True)
     if result.returncode != 0:
-        raise DriverError(f"the loader could not read {RAW_EVENTS_FILE}: {_error_summary(result.stdout + result.stderr)}")
+        raise DriverError(f"the loader could not read {RAW_EVENTS_FILE}: {error_summary(result.stdout + result.stderr)}")
     print(f"{RAW_EVENTS}: the loader parsed {plan.total:,} rows")
 
 
@@ -212,7 +212,7 @@ def load_raw_events(settings: dict, conn, plan: RawEventsPlan, position: int, to
     started = time.monotonic()
     # Insert: the loader sends the file to ClickHouse in chunks; a failure says that a rerun is safe.
     with _gzipped_copy(plan) as work_dir:
-        _insert_table(settings, work_dir, RAW_EVENTS, _progress_label(position, total_tables, RAW_EVENTS), plan.total,
+        insert_table(settings, work_dir, RAW_EVENTS, progress_label(position, total_tables, RAW_EVENTS), plan.total,
                       f"Rerunning is safe (copies of one message merge into one row): rerun with --tables {RAW_EVENTS} "
                       "--allow-nonempty.")
     # Check: count per topic again and compare with the file.
@@ -226,7 +226,7 @@ def load_raw_events_step(args, settings: dict, conn, plan: RawEventsPlan, result
     if args.dry_run:
         dry_run_raw_events(settings, plan)
         return
-    _require_yes(args)
+    require_yes(args)
     position = len(results) + 1
     seconds = load_raw_events(settings, conn, plan, position, position)
     results.append((RAW_EVENTS, plan.total, seconds))

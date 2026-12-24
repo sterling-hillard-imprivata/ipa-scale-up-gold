@@ -519,7 +519,7 @@ class TestEnvironmentAndErrorText(unittest.TestCase):
         env = {"CH_PASSWORD_FILE": self.password_file("from-the-file\n"), "CH_PASSWORD": "from-the-variable"}
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            password = ch_access._read_password(env, "CH_PASSWORD_FILE", "CH_PASSWORD")
+            password = ch_access.read_password(env, "CH_PASSWORD_FILE", "CH_PASSWORD")
         self.assertEqual(password, "from-the-file")
         self.assertIn("CH_PASSWORD is set as well and is ignored: CH_PASSWORD_FILE wins", out.getvalue())
         self.assertNotIn("from-the-file", out.getvalue())
@@ -528,7 +528,7 @@ class TestEnvironmentAndErrorText(unittest.TestCase):
     def test_an_unreadable_password_file_says_what_to_do_and_never_shows_the_password(self):
         env = {"CH_PASSWORD_FILE": "/no/such/password-file", "CH_PASSWORD": "from-the-variable"}
         with self.assertRaises(ch_access.DriverError) as caught, contextlib.redirect_stdout(io.StringIO()):
-            ch_access._read_password(env, "CH_PASSWORD_FILE", "CH_PASSWORD")
+            ch_access.read_password(env, "CH_PASSWORD_FILE", "CH_PASSWORD")
         self.assertIn("cannot read CH_PASSWORD_FILE", str(caught.exception))
         self.assertIn("unset it to use CH_PASSWORD", str(caught.exception))
         self.assertNotIn("from-the-variable", str(caught.exception))
@@ -537,12 +537,12 @@ class TestEnvironmentAndErrorText(unittest.TestCase):
         """A reset connection or an IP allowlist block must name the host and the reason, not a mask of the words."""
         text = ("connection to ch.example.invalid failed: [Errno 104] Connection reset by peer (the request may "
                 "or may not have been applied)")
-        self.assertEqual(ch_access._error_summary(text), text)
+        self.assertEqual(ch_access.error_summary(text), text)
 
     def test_a_clickhouse_error_is_shown_as_its_code_name_and_a_mask_only(self):
         """The text of a ClickHouse error can quote the row that failed."""
         text = "HTTP 400: Code: 27. DB::Exception: Cannot parse input: 'secret-value-123' (CANNOT_PARSE_INPUT_ASSERTION_FAILED)"
-        shown = ch_access._error_summary(text)
+        shown = ch_access.error_summary(text)
         self.assertIn("ClickHouse error 27", shown)
         self.assertNotIn("secret-value-123", shown)
 
@@ -591,7 +591,7 @@ class TestChecksUpToExtractEnd(unittest.TestCase):
     def _load(self, upto_ms=None):
         def insert(*_args):
             self.conn.inserted = True
-        with mock.patch.object(load_steps, "_insert_table", insert), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(load_steps, "insert_table", insert), contextlib.redirect_stdout(io.StringIO()):
             return load_steps.load_table({}, self.conn, "unused", "activity_events", "[1/1] activity_events", 50, 100,
                                      self.expected_fp, upto_ms=upto_ms)
 
