@@ -5,6 +5,19 @@ below from inside this folder (`cd snowflake_load`); the tests run with `python3
 it drives lives in `../common/load_clickhouse.py`. Synthetic data generation is a separate feature: see
 `../synthetic/README.md`.
 
+## Where the code lives
+
+| file | what it does |
+|---|---|
+| `export_snowflake_extracts.py` | exports the tables from Snowflake to files |
+| `convert_snowflake_extract.py` | turns the exported files into the Bronze tables' columns |
+| `load_snowflake_extract.py` | the loader's command line and plain run; start here |
+| `ch_access.py` | the ClickHouse connection from the environment, error text, row counts, schema check, fingerprint query |
+| `conversion_report.py` | runs the converter and reads its report |
+| `load_steps.py` | loads one table through `common/load_clickhouse.py` and checks its count and fingerprint |
+| `overlap_load.py` | the event-time window, `--overlap skip` and `replace`, the delete |
+| `raw_events_load.py` | `landing_events.csv` into `patient_secure.raw_events` |
+
 ## Exporting from Snowflake
 
 `export_snowflake_extracts.py` replaces running `snow sql ... --format csv -q "select * from <table>" > <table>.csv` by

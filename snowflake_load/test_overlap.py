@@ -20,6 +20,10 @@ from unittest import mock
 
 import convert_snowflake_extract as converter
 import load_snowflake_extract as driver
+import ch_access
+import conversion_report
+import load_steps
+import overlap_load
 import local_clickhouse
 from test_convert_snowflake_extract import (
     ACTIVITY_HEADER, CONFIG_HEADER, CREATION_HEADER, IDV_HEADER, MAPPING, Workspace, fake_id, meta, read_output,
@@ -212,7 +216,7 @@ class TestConverterWindow(Workspace):
 
 PASSWORD, USER = "fake-loader-password-5521", "ps_test_loader"
 DELETE_PASSWORD, DELETE_USER = "fake-delete-password-8842", "ps_test_deleter"
-EVENT_TABLES = list(driver.EVENT_TABLES)
+EVENT_TABLES = list(conversion_report.EVENT_TABLES)
 LOADER_TABLES = EVENT_TABLES + ["locations", "photo_events"]
 
 
@@ -227,9 +231,9 @@ class TestCountMismatchAdvice(unittest.TestCase):
     """The advice after a count mismatch must never tell an admin to TRUNCATE a table that held other rows."""
 
     def check(self, rows_before: int, rows_after: int) -> str:
-        with mock.patch.object(driver, "_count_rows", return_value=rows_after):
-            with self.assertRaises(driver.DriverError) as raised:
-                driver._check_row_count(None, "activity_events", "[1/1] activity_events", 5, rows_before, None)
+        with mock.patch.object(load_steps, "_count_rows", return_value=rows_after):
+            with self.assertRaises(ch_access.DriverError) as raised:
+                load_steps._check_row_count(None, "activity_events", "[1/1] activity_events", 5, rows_before, None)
         return str(raised.exception)
 
     def test_an_empty_table_before_the_load_may_be_truncated(self):
@@ -348,7 +352,7 @@ class TestDriverOverlap(unittest.TestCase):
         self.assertIn("none (empty)", out)
         self.assertIn("fingerprint matches the source files", out)
         self.assertNotIn("skip-load-in-progress", out)
-        self.assertFalse(os.path.exists(os.path.join(self.work_dir, driver.IN_PROGRESS_FILE)))
+        self.assertFalse(os.path.exists(os.path.join(self.work_dir, overlap_load.IN_PROGRESS_FILE)))
         self.assert_nothing_leaked(out, err)
 
     def test_skip_with_a_window_keeps_to_the_window_and_loads_nothing_into_a_table_with_no_row_in_it(self):
@@ -428,7 +432,7 @@ class TestDriverOverlap(unittest.TestCase):
         cut_ms = epoch_ms("2025-03-04T05:30:00.500")
         self.assertIn("the conversion wrote 4 rows but patient_secure.activity_events gained 3", message)
         self.assertIn(f"ALTER TABLE patient_secure.activity_events DELETE WHERE metadata_occurredAt < {cut_ms}", message)
-        self.assertTrue(os.path.exists(os.path.join(self.work_dir, driver.IN_PROGRESS_FILE)))
+        self.assertTrue(os.path.exists(os.path.join(self.work_dir, overlap_load.IN_PROGRESS_FILE)))
         # a rerun is refused, with or without the converted files
         for extra in ([], ["--reuse-converted"]):
             again, _, _ = self.skip("--yes", *extra)
@@ -436,7 +440,7 @@ class TestDriverOverlap(unittest.TestCase):
         # the admin's cleanup, exactly as the message says, then the marker goes and a fresh conversion loads the lot
         self.ch.query(f"ALTER TABLE patient_secure.activity_events DELETE WHERE metadata_occurredAt < {cut_ms} "
                       "SETTINGS mutations_sync = 2")
-        os.unlink(os.path.join(self.work_dir, driver.IN_PROGRESS_FILE))
+        os.unlink(os.path.join(self.work_dir, overlap_load.IN_PROGRESS_FILE))
         self.assertEqual(self.ids("activity_events"), ["seed-1", "seed-2"])
         message, out, _ = self.skip("--yes")
         self.assertIsNone(message, out)
@@ -798,12 +802,12 @@ class TestDriverOverlap(unittest.TestCase):
         """Guard: the table name in a DELETE comes from a fixed list, so no argument or file name can reach it."""
         deleter = load_clickhouse.Connection("127.0.0.1", self.ch.port, DELETE_USER, DELETE_PASSWORD, False)
         loader = load_clickhouse.Connection("127.0.0.1", self.ch.port, USER, PASSWORD, False)
-        window = driver.Window(FROM, UNTIL)
+        window = overlap_load.Window(FROM, UNTIL)
         for table in ["locations", "photo_events", "goose_db_version", "activity_events; DROP TABLE x"]:
-            with self.assertRaises(driver.DriverError, msg=table):
-                driver.delete_window(loader, deleter, table, window, "u")
-            with self.assertRaises(driver.DriverError, msg=table):
-                driver.check_delete_grants(deleter, [table])
+            with self.assertRaises(ch_access.DriverError, msg=table):
+                overlap_load.delete_window(loader, deleter, table, window, "u")
+            with self.assertRaises(ch_access.DriverError, msg=table):
+                overlap_load.check_delete_grants(deleter, [table])
         message, _, _ = self.replace(keep=KEPT_SOURCES | {"face_biometric_photos"})
         self.assertIn("--overlap replace deletes only from", message)
 
@@ -856,7 +860,7 @@ class TestDriverOverlap(unittest.TestCase):
         """A child process environment is visible in the process list of some systems."""
         with mock.patch.dict(os.environ, {"CH_PASSWORD": "a", "CH_PASSWORD_FILE": "b", "CH_DELETE_PASSWORD": "c",
                                           "CH_DELETE_PASSWORD_FILE": "d", "CH_DELETE_USER": "u"}):
-            env = driver._child_env()
+            env = ch_access._child_env()
         for name in ("CH_PASSWORD", "CH_PASSWORD_FILE", "CH_DELETE_PASSWORD", "CH_DELETE_PASSWORD_FILE"):
             self.assertNotIn(name, env)
         self.assertEqual(env["CH_DELETE_USER"], "u")

@@ -8,6 +8,9 @@ import unittest
 from unittest import mock
 
 import load_snowflake_extract as drv
+import ch_access
+import load_steps
+import raw_events_load
 
 HEADER = "kafka_topic,kafka_partition,kafka_offset,kafka_timestamp,raw\n"
 ROWS = ('t-a,0,1,2026-05-13 10:08:40.600,"{""data_0"":{},""metadata"":{}}"\n'
@@ -51,7 +54,7 @@ class Base(unittest.TestCase):
         out = io.StringIO()
         result = mock.Mock(returncode=loader_rc, stdout="  loaded\n", stderr="")
         with mock.patch.object(drv.load_clickhouse, "Connection", return_value=server), \
-                mock.patch.object(drv, "_run_loader", return_value=result) as loader, \
+                mock.patch.object(load_steps, "_run_loader", return_value=result) as loader, \
                 contextlib.redirect_stdout(out):
             try:
                 drv.main(["--input-dir", self.tmp, *(["--tables", *tables] if tables else []), *argv], env=ENV)
@@ -63,21 +66,21 @@ class Base(unittest.TestCase):
 
 class TestReadFile(Base):
     def test_counts_rows_per_topic(self):
-        self.assertEqual(drv.read_raw_events_file(os.path.join(self.tmp, "landing_events.csv")),
+        self.assertEqual(raw_events_load.read_raw_events_file(os.path.join(self.tmp, "landing_events.csv")),
                          ({"t-a": 2, "t-b": 1}, 3))
 
     def test_wrong_header_and_short_rows_are_refused(self):
         path = os.path.join(self.tmp, "landing_events.csv")
         self.write("a,b\n1,2\n")
-        with self.assertRaisesRegex(drv.DriverError, "wrong header"):
-            drv.read_raw_events_file(path)
+        with self.assertRaisesRegex(ch_access.DriverError, "wrong header"):
+            raw_events_load.read_raw_events_file(path)
         self.write(HEADER + "t-a,0,1\n")
-        with self.assertRaisesRegex(drv.DriverError, "line 2"):
-            drv.read_raw_events_file(path)
+        with self.assertRaisesRegex(ch_access.DriverError, "line 2"):
+            raw_events_load.read_raw_events_file(path)
 
     def test_a_field_over_the_csv_default_limit_is_read(self):
         self.write(HEADER + "t-a,0,1,2026-05-13 10:08:40.600," + "x" * 200_000 + "\n")
-        self.assertEqual(drv.read_raw_events_file(os.path.join(self.tmp, "landing_events.csv"))[1], 1)
+        self.assertEqual(raw_events_load.read_raw_events_file(os.path.join(self.tmp, "landing_events.csv"))[1], 1)
 
 
 class TestRun(Base):
@@ -152,7 +155,7 @@ class TestRun(Base):
             seen.update(files=os.listdir(work_dir), dir=work_dir)
             return mock.Mock(returncode=0, stdout="", stderr="")
         with mock.patch.object(drv.load_clickhouse, "Connection", return_value=Server()), \
-                mock.patch.object(drv, "_run_loader", side_effect=fake_loader), \
+                mock.patch.object(load_steps, "_run_loader", side_effect=fake_loader), \
                 contextlib.redirect_stdout(io.StringIO()):
             drv.main(["--input-dir", self.tmp, "--tables", "raw_events", "--yes"], env=ENV)
         self.assertEqual(seen["files"], ["raw_events__landing.csv.gz"])

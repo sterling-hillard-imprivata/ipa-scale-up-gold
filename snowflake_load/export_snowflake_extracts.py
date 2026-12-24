@@ -369,9 +369,8 @@ def _build_parser():
     return ap
 
 
-def main(argv=None):
-    ap = _build_parser()
-    args = ap.parse_args(argv)
+def _check_options(ap, args):
+    """Refuse options that are wrong or contradict each other, before anything is read or created."""
     try:
         validate_identifier("--connection", args.connection, CONNECTION)
         validate_identifier("--database", args.database)
@@ -381,7 +380,6 @@ def main(argv=None):
             validate_until(args.until)
     except ValueError as e:
         ap.error(str(e))
-    # Options that contradict each other are refused before anything is read or created.
     if args.limit is not None and args.limit < 1:
         ap.error("--limit must be a positive number of rows")
     if args.table and args.exclude:
@@ -389,36 +387,32 @@ def main(argv=None):
     # A sample and a full export never share a directory, so a sample cannot be mistaken for the real files.
     sample_marker = os.path.join(args.output_dir, repo_guard.SAMPLE_MARKER)
     if os.path.isdir(args.output_dir):
-        has_csv = any(f.endswith((".csv", ".json")) for f in os.listdir(args.output_dir))
-        if args.limit and has_csv and not os.path.exists(sample_marker):
+        has_files = any(f.endswith((".csv", ".json")) for f in os.listdir(args.output_dir))
+        if args.limit and has_files and not os.path.exists(sample_marker):
             ap.error("--limit writes a sample and would replace full extract files; use a new --output-dir")
         if not args.limit and os.path.exists(sample_marker):
             ap.error(f"--output-dir holds a sample ({repo_guard.SAMPLE_MARKER}); use a new --output-dir for a full export")
     if repo_guard.is_inside_repo(args.output_dir):
         ap.error("--output-dir is inside the repository; the exports hold real patient data and must stay outside it")
-    try:
-        mapping, _ = conv.load_config(os.path.join(HERE, "snowflake_extract_mapping.json"), os.path.join(HERE, "bronze_schema.json"))
-        jobs = build_jobs(mapping, args.exclude, args.idv, args.table)
-    except conv.ConversionError as e:
-        sys.exit(f"ERROR: {e}")
-    if any(j.name == "patient_audit_consent_saves" for j in jobs):
-        print("WARNING: consent saves hold first names, last names and emails of patients.", file=sys.stderr)
 
+
+def _prepare_output(args, jobs):
+    """Create the private output directory, give every job the chosen format, and mark a sample directory."""
     os.makedirs(args.output_dir, mode=0o700, exist_ok=True)
     if os.stat(args.output_dir).st_mode & 0o077:
         print(f"WARNING: {args.output_dir} is readable by other users; the files are 0600 but consider 'chmod 700'.",
               file=sys.stderr)
     args.output_dir = os.path.abspath(args.output_dir)
-    # Every file gets the chosen format's extension.
     for job in jobs:
         job.extension = args.format
-    # A sample run marks its directory and says so on the terminal.
     if args.limit:
         with open(os.path.join(args.output_dir, repo_guard.SAMPLE_MARKER), "w", encoding="utf-8") as marker:
             marker.write(f"Sample: at most {args.limit} rows per table. Not an extract; do not convert or load.\n")
         print(f"WARNING: SAMPLE run, at most {args.limit} rows per table; do not convert or load these files.",
               file=sys.stderr)
 
+
+def _print_header(args, jobs):
     print(f"connection: {args.connection}   database: {args.database}   role: {args.role}   "
           f"warehouse: {args.warehouse}")
     print(f"output: {args.output_dir}   tables: {len(jobs)}   "
@@ -426,6 +420,10 @@ def main(argv=None):
     print("If the snow session expires during a long export, re-authenticate and run this again: "
           "verified files are skipped.", flush=True)
 
+
+def _export_all(args, jobs):
+    """Export the jobs one after another. Returns (one result row per job tried, the failure messages). Stops at the
+    first failure unless --keep-going."""
     results, failures = [], []
     for job in jobs:
         started = time.monotonic()
@@ -442,6 +440,11 @@ def main(argv=None):
                         "status": status})
         if status == "FAILED" and not args.keep_going:
             break
+    return results, failures
+
+
+def _print_outcome(args, jobs, mapping, results, failures):
+    """The summary table and what to do next. Returns the exit status: 1 when any table failed, else 0."""
     print_summary(results)
     if args.no_verify:
         print("\nNOTE: --no-verify was used; row counts were not compared with count(*).")
@@ -454,12 +457,29 @@ def main(argv=None):
         return 1
     if args.limit:
         print(f"\nSample written (at most {args.limit} rows per table); no converter command is printed for a sample.")
-        return 0
-    if args.format != "csv":
+    elif args.format != "csv":
         print(f"\n{args.format} files written; the converter reads CSV only, so there is no converter command.")
-        return 0
-    print("\nNext step, from this folder:\n  " + next_step_command(args, jobs, mapping))
+    else:
+        print("\nNext step, from this folder:\n  " + next_step_command(args, jobs, mapping))
     return 0
+
+
+def main(argv=None):
+    ap = _build_parser()
+    args = ap.parse_args(argv)
+    _check_options(ap, args)
+    try:
+        mapping, _ = conv.load_config(os.path.join(HERE, "snowflake_extract_mapping.json"),
+                                      os.path.join(HERE, "bronze_schema.json"))
+        jobs = build_jobs(mapping, args.exclude, args.idv, args.table)
+    except conv.ConversionError as e:
+        sys.exit(f"ERROR: {e}")
+    if any(j.name == "patient_audit_consent_saves" for j in jobs):
+        print("WARNING: consent saves hold first names, last names and emails of patients.", file=sys.stderr)
+    _prepare_output(args, jobs)
+    _print_header(args, jobs)
+    results, failures = _export_all(args, jobs)
+    return _print_outcome(args, jobs, mapping, results, failures)
 
 
 if __name__ == "__main__":

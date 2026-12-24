@@ -16,6 +16,8 @@ import zlib
 
 import fingerprint as fp
 import load_snowflake_extract as driver
+import ch_access
+import conversion_report
 from test_convert_snowflake_extract import (
     ACTIVITY_HEADER, VERIFICATION_HEADER, Workspace, exclude_unfixtured_args,
     fake_id, meta, write_csv, write_fixture_extracts,
@@ -141,7 +143,7 @@ class TestConverterFingerprint(Workspace):
         self.run_main(*exclude_unfixtured_args(), *args)
         with open(self.out("conversion-report.json")) as f:
             report = json.load(f)
-        return report, driver.expected_fingerprints(report)
+        return report, conversion_report.expected_fingerprints(report)
 
     def assert_event_fingerprint(self, got, expected):
         v = got.values
@@ -202,8 +204,8 @@ class TestConverterFingerprint(Workspace):
         """Refusing is safer than loading with no check."""
         report, _ = self.converted()
         del report[0]["fingerprint"]
-        with self.assertRaises(driver.DriverError) as caught:
-            driver.expected_fingerprints(report)
+        with self.assertRaises(ch_access.DriverError) as caught:
+            conversion_report.expected_fingerprints(report)
         self.assertIn("has no fingerprint in the conversion report", str(caught.exception))
 
 

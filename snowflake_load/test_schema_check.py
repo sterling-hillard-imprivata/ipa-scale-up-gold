@@ -17,6 +17,7 @@ from unittest import mock
 
 import dump_bronze_schema
 import load_snowflake_extract as driver
+import ch_access
 import local_clickhouse
 from test_convert_snowflake_extract import exclude_unfixtured_sources, write_fixture_extracts
 from test_load_snowflake_extract import (
@@ -65,9 +66,9 @@ class TestSchemaCheck(unittest.TestCase):
 
     def drop_column(self, table, name):
         """Drop a column for one test and add it back in its old position, so the table is as it was."""
-        names = [c["name"] for c in driver._read_schema_file()[table]]
+        names = [c["name"] for c in ch_access._read_schema_file()[table]]
         index = names.index(name)
-        types = {c["name"]: c["type"] for c in driver._read_schema_file()[table]}
+        types = {c["name"]: c["type"] for c in ch_access._read_schema_file()[table]}
         where = f"AFTER {names[index - 1]}" if index else "FIRST"
         self.alter(table, f"DROP COLUMN {name}", f"ADD COLUMN {name} {types[name]} {where}")
 
@@ -114,7 +115,7 @@ class TestSchemaCheck(unittest.TestCase):
         bronze_schema.json must equal what a host built from its migrations reports."""
         for table in EXPECTED:
             text = self.ch.query(dump_bronze_schema.columns_sql("patient_secure", table))
-            self.assertEqual(dump_bronze_schema.parse_columns(text), driver._read_schema_file()[table])
+            self.assertEqual(dump_bronze_schema.parse_columns(text), ch_access._read_schema_file()[table])
 
     def test_a_missing_column_is_refused_before_any_conversion_or_insert(self):
         self.drop_column("activity_events", "metadata_workflowId")
@@ -134,7 +135,7 @@ class TestSchemaCheck(unittest.TestCase):
 
     def test_at_most_ten_columns_are_listed_and_the_rest_counted(self):
         # the last twelve columns: none of them is in the sorting key, so ClickHouse lets them go
-        dropped = [c["name"] for c in driver._read_schema_file()["photo_events"]][-12:]
+        dropped = [c["name"] for c in ch_access._read_schema_file()["photo_events"]][-12:]
         for name in reversed(dropped):
             self.drop_column("photo_events", name)
         message, _, _ = self.run_driver("--yes", "--dry-run", also_convert=["face_biometric_photos"])

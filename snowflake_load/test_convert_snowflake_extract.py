@@ -723,11 +723,11 @@ class TestOtherVariantRows(Workspace):
         self.assertEqual(with_foreign["rows_written"], clean["rows_written"])
 
     def test_expected_counts_of_the_driver_exclude_them(self):
-        import load_snowflake_extract as driver
+        import conversion_report
         self.convert([foreign_row(900), foreign_row(901)])
         with open(self.out("conversion-report.json"), encoding="utf-8") as f:
             report = json.load(f)
-        self.assertEqual(driver.expected_rows(report), {"patient_audit_events": 400})
+        self.assertEqual(conversion_report.expected_rows(report), {"patient_audit_events": 400})
 
     def test_an_empty_action_type_is_still_an_error_among_foreign_rows(self):
         with self.assertRaises(SystemExit) as caught:
