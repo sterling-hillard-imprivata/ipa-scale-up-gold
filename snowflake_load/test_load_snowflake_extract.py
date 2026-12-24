@@ -592,8 +592,9 @@ class TestChecksUpToExtractEnd(unittest.TestCase):
         def insert(*_args):
             self.conn.inserted = True
         with mock.patch.object(load_steps, "insert_table", insert), contextlib.redirect_stdout(io.StringIO()):
-            return load_steps.load_table({}, self.conn, "unused", "activity_events", "[1/1] activity_events", 50, 100,
-                                     self.expected_fp, upto_ms=upto_ms)
+            return load_steps.load_table(load_steps.TableLoad(
+                {}, self.conn, "unused", "activity_events", "[1/1] activity_events", 50, self.expected_fp, 100,
+                upto_ms=upto_ms))
 
     def test_without_the_bound_live_rows_fail_the_count_check(self):
         with self.assertRaises(ch_access.DriverError) as caught:

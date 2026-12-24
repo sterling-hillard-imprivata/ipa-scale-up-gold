@@ -233,7 +233,8 @@ class TestCountMismatchAdvice(unittest.TestCase):
     def check(self, rows_before: int, rows_after: int) -> str:
         with mock.patch.object(load_steps, "count_rows", return_value=rows_after):
             with self.assertRaises(ch_access.DriverError) as raised:
-                load_steps.check_row_count(None, "activity_events", "[1/1] activity_events", 5, rows_before, None)
+                load_steps.check_row_count(load_steps.TableLoad(
+                    {}, None, "unused", "activity_events", "[1/1] activity_events", 5, None, rows_before))
         return str(raised.exception)
 
     def test_an_empty_table_before_the_load_may_be_truncated(self):

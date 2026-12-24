@@ -104,7 +104,7 @@ from ch_access import (
 from conversion_report import (
     LOCATIONS, convert_extract, narrow_to_requested_tables, ordered, read_conversion, read_report,
 )
-from load_steps import dry_run_checks, load_table, progress_label, require_yes
+from load_steps import TableLoad, dry_run_checks, load_table, progress_label, require_yes
 from overlap_load import (
     OVERLAP_REPLACE, OVERLAP_SKIP, check_options, choose_tables, print_plan, run_windowed,
 )
@@ -188,8 +188,8 @@ def run_plain(args, settings: dict, conn) -> Optional[tuple]:
             upto_ms = None
             if args.checks_up_to_extract_end and table != LOCATIONS:
                 upto_ms = fingerprint.upper_bound_ms(expected_fp[table])
-            seconds = load_table(settings, conn, work_dir, table, progress_label(position, len(tables), table),
-                                 expected[table], rows_now[table], expected_fp[table], upto_ms=upto_ms)
+            seconds = load_table(TableLoad(settings, conn, work_dir, table, progress_label(position, len(tables), table),
+                                           expected[table], expected_fp[table], rows_now[table], upto_ms=upto_ms))
             results.append((table, expected[table], seconds))
     return results, work_dir
 

@@ -18,7 +18,7 @@ from conversion_report import (
     EVENT_TABLES, IDV_TABLE, LOCATIONS, convert_extract, narrow_to_requested_tables, ordered,
     read_conversion, read_report,
 )
-from load_steps import dry_run_checks, load_table, progress_label, require_yes
+from load_steps import TableLoad, dry_run_checks, load_table, progress_label, require_yes
 
 import convert_snowflake_extract as converter
 import load_clickhouse
@@ -519,8 +519,8 @@ def _load_in_window_mode(run: WindowedRun) -> list:
             skip_marker = is_event_table and args.overlap == OVERLAP_SKIP
             if skip_marker:
                 _write_marker(marker, table, state.skip_cuts_ms.get(table))
-            load_table(run.settings, run.conn, run.work_dir, table, label, expected[table], rows_before,
-                       run.expected_fp[table], recovery)
+            load_table(TableLoad(run.settings, run.conn, run.work_dir, table, label, expected[table],
+                                 run.expected_fp[table], rows_before, recovery))
             if skip_marker:
                 os.unlink(marker)
         results.append((table, expected[table], time.monotonic() - started))

@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import time
+from dataclasses import dataclass, replace
 from typing import Optional
 
 # ch_access first: it puts ../common on sys.path, where load_clickhouse lives.
@@ -68,32 +69,51 @@ def _count_mismatch_advice(table: str, rows_before: int) -> str:
             f"--tables {table}.")
 
 
-def check_row_count(conn, table: str, label: str, expected: int, rows_before: int, recovery: Optional[str],
-                     upto_ms: Optional[int] = None) -> None:
-    after = count_rows(conn, table, upto_ms)
-    loaded = after - rows_before
-    if loaded != expected:
+@dataclass
+class TableLoad:
+    """One table's load: where its converted files are, what the conversion expects of it, and the state of the
+    table just before. load_table and its two checks take this instead of a long list of values."""
+    settings: dict                  # the loader user's connection settings
+    conn: object                    # the loader user's open connection
+    work_dir: str                   # where the converted files are
+    table: str
+    label: str                      # the prefix of every progress line, e.g. "[4/7] activity_events"
+    expected: int                   # rows the conversion wrote
+    expected_fp: object             # the fingerprint of those rows
+    rows_before: int                # the table's row count just before this load (after a delete, in replace mode)
+    recovery: Optional[str] = None  # replaces the clean-up advice of the failure messages (the overlap modes have their own)
+    upto_ms: Optional[int] = None   # --checks-up-to-extract-end: count only events at or before this event time
+
+
+def check_row_count(job: TableLoad) -> None:
+    """Raises DriverError unless the table gained exactly the rows the conversion wrote."""
+    after = count_rows(job.conn, job.table, job.upto_ms)
+    loaded = after - job.rows_before
+    if loaded != job.expected:
         bound = ""
-        if upto_ms is not None:
-            bound = f" (counted up to event time {converter.format_ms(upto_ms)})"
+        if job.upto_ms is not None:
+            bound = f" (counted up to event time {converter.format_ms(job.upto_ms)})"
         raise DriverError(
-            f"{table}: the conversion wrote {expected:,} rows but {DATABASE}.{table} gained {loaded:,} "
-            f"(was {rows_before:,}, now {after:,}){bound}. Stopped; nothing after this table was loaded. " +
-            (recovery or _count_mismatch_advice(table, rows_before)))
-    print(f"{label}: count checked: {DATABASE}.{table} gained {loaded:,} rows, as converted")
+            f"{job.table}: the conversion wrote {job.expected:,} rows but {DATABASE}.{job.table} gained "
+            f"{loaded:,} (was {job.rows_before:,}, now {after:,}){bound}. Stopped; nothing after this table was "
+            f"loaded. " + (job.recovery or _count_mismatch_advice(job.table, job.rows_before)))
+    print(f"{job.label}: count checked: {DATABASE}.{job.table} gained {loaded:,} rows, as converted")
 
 
-def _check_fingerprint(conn, table: str, label: str, expected_fp, fingerprint_before, rows_before: int,
-                       recovery: Optional[str], upto_ms: Optional[int] = None) -> None:
-    wrong = fingerprint.differences(expected_fp, fingerprint_before, table_fingerprint(conn, table, upto_ms))
+def _check_fingerprint(job: TableLoad, fingerprint_before) -> None:
+    """Raises DriverError unless the loaded rows have the fingerprint of the converted rows."""
+    table = job.table
+    wrong = fingerprint.differences(job.expected_fp, fingerprint_before,
+                                    table_fingerprint(job.conn, table, job.upto_ms))
     if wrong:
         names = ", ".join(fingerprint.LABELS[key] for key in wrong)
-        if rows_before and not recovery:
+        if job.rows_before and not job.recovery:
             cleanup = (f"{DATABASE}.{table} held rows before this load, so TRUNCATE would remove them too; an "
                        "admin must decide which rows to delete")
         else:
             cleanup = f"An admin should TRUNCATE TABLE {DATABASE}.{table}"
-        advice = (f"{recovery} Find the cause first (see 'When the fingerprint differs' in the README)." if recovery
+        advice = (f"{job.recovery} Find the cause first (see 'When the fingerprint differs' in the README)."
+                  if job.recovery
                   else f"{cleanup}, then find the cause before loading again (see 'When the fingerprint differs' "
                        "in the README).")
         raise DriverError(
@@ -101,27 +121,23 @@ def _check_fingerprint(conn, table: str, label: str, expected_fp, fingerprint_be
             f"files in: {names}. The loaded table does not hold what the extract held. Stopped; nothing after "
             f"this table was loaded. {advice}")
     parts = "tenant ids, location ids" if table == LOCATIONS else "event ids, tenant ids, times"
-    print(f"{label}: fingerprint matches the source files ({parts})")
+    print(f"{job.label}: fingerprint matches the source files ({parts})")
 
 
-def load_table(settings: dict, conn, work_dir: str, table: str, label: str, expected: int, rows_before: int,
-               expected_fp, recovery: Optional[str] = None, upto_ms: Optional[int] = None) -> float:
-    """Load one table and check its row count, then its fingerprint. Needs the converted files of `table` in
-    `work_dir` and `rows_before`, the table's row count just before this load (after a delete, in replace
-    mode). Returns the seconds taken. Raises DriverError at the first problem and never loads another table.
-    `recovery` replaces the clean-up advice of the failure messages (the overlap modes have their own).
-    `upto_ms` (--checks-up-to-extract-end) limits both checks to events at or before that event time, so rows a
-    live sink writes during the load are not counted as the loader's; `rows_before` is then counted again here
-    with the same limit."""
+def load_table(job: TableLoad) -> float:
+    """Load one table and check its row count, then its fingerprint. Returns the seconds taken. Raises
+    DriverError at the first problem and never loads another table. With --checks-up-to-extract-end
+    (`job.upto_ms`) both checks leave out events newer than that time, so rows a live sink writes during the load
+    are not counted as the loader's; `rows_before` is then counted again here with the same limit."""
     started = time.monotonic()
-    if upto_ms is not None:
-        rows_before = count_rows(conn, table, upto_ms)
-        print(f"{label}: the checks count events up to {converter.format_ms(upto_ms)}, the newest among the "
+    if job.upto_ms is not None:
+        job = replace(job, rows_before=count_rows(job.conn, job.table, job.upto_ms))
+        print(f"{job.label}: the checks count events up to {converter.format_ms(job.upto_ms)}, the newest among the "
               "converted rows; newer rows (a live sink) are left out")
-    fingerprint_before = table_fingerprint(conn, table, upto_ms)
-    insert_table(settings, work_dir, table, label, expected, recovery)
-    check_row_count(conn, table, label, expected, rows_before, recovery, upto_ms)
-    _check_fingerprint(conn, table, label, expected_fp, fingerprint_before, rows_before, recovery, upto_ms)
+    fingerprint_before = table_fingerprint(job.conn, job.table, job.upto_ms)
+    insert_table(job.settings, job.work_dir, job.table, job.label, job.expected, job.recovery)
+    check_row_count(job)
+    _check_fingerprint(job, fingerprint_before)
     return time.monotonic() - started
 
 
