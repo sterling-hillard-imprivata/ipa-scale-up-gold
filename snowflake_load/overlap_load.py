@@ -141,6 +141,31 @@ class ServerState:
     rows_in_window: dict = field(default_factory=dict)  # {event table: rows inside the window}; every mode but skip
 
 
+@dataclass
+class DeleteAccess:
+    """The delete user's connection and name, ready for the first delete."""
+    conn: object
+    user: str
+
+
+@dataclass
+class WindowedRun:
+    """Everything one --overlap / --from / --until run knows. run_windowed fills it in step by step, and the helpers
+    below take this one object instead of a long list of separate values."""
+    args: object
+    settings: dict            # the loader user's connection settings
+    conn: object              # the loader user's open connection
+    window: Window
+    work_dir: str             # where the converted files are
+    tables: list              # the tables this run handles, in load order
+    events: list              # ... without locations: the tables that have an event time
+    state: Optional[ServerState] = None          # what ClickHouse held at the preflight
+    report: Optional[list] = None                # the converter's report
+    expected: Optional[dict] = None              # {table: rows the conversion wrote}
+    expected_fp: Optional[dict] = None           # {table: the fingerprint of those rows}
+    delete_access: Optional[DeleteAccess] = None   # replace mode only
+
+
 def check_report_window(report: list, window: Window, overlap: Optional[str], cuts: dict, tables: list,
                         work_dir: str) -> None:
     """--reuse-converted: refuse files made for another window, or with a skip cut the table has since
@@ -294,11 +319,11 @@ def _refuse_tables_outside_the_event_tables(events: list) -> None:
                           "converted as well. Leave them out (--exclude, or --tables).")
 
 
-def _refuse_empty_replacements(args, tables: list, state: ServerState, expected: dict) -> None:
+def _refuse_empty_replacements(run: WindowedRun) -> None:
     """A table the window would be emptied of, with no row of the extract to put back, is almost always a wrong
     window or the wrong files: refuse the whole run before any table is deleted from."""
-    empty = [t for t in tables if t != LOCATIONS and not expected[t] and state.rows_in_window[t]]
-    if empty and not args.allow_empty_replacement:
+    empty = [t for t in run.tables if t != LOCATIONS and not run.expected[t] and run.state.rows_in_window[t]]
+    if empty and not run.args.allow_empty_replacement:
         raise DriverError(
             f"{', '.join(empty)}: the extract holds no row in the window to replace what ClickHouse has there "
             "(a wrong window or the wrong files?). Nothing was deleted. If deleting without a replacement is "
@@ -352,23 +377,15 @@ def delete_window(conn, delete_conn, table: str, window: Window, user: str, labe
     return found
 
 
-@dataclass
-class DeleteAccess:
-    """The delete user's connection and name, ready for the first delete."""
-    conn: object
-    user: str
-
-
-def _connect_for_delete(args, delete_settings: dict, tables: list, state: ServerState,
-                        expected: dict, events: list) -> DeleteAccess:
+def _connect_for_delete(run: WindowedRun, delete_settings: dict) -> DeleteAccess:
     """Guards 7 and 8: refuse a table with no replacement, then connect as the delete user and check its
     grants on every event table, all before the first delete."""
-    _refuse_empty_replacements(args, tables, state, expected)
+    _refuse_empty_replacements(run)
     delete_conn = load_clickhouse.Connection(delete_settings["host"], delete_settings["port"],
                                              delete_settings["user"], delete_settings["password"],
                                              delete_settings["secure"], timeout=DELETE_TIMEOUT_SECONDS)
-    user = check_delete_grants(delete_conn, events)
-    print(f"\nthe delete user is {user}; it may ALTER DELETE on the {len(events)} tables above")
+    user = check_delete_grants(delete_conn, run.events)
+    print(f"\nthe delete user is {user}; it may ALTER DELETE on the {len(run.events)} tables above")
     return DeleteAccess(delete_conn, user)
 
 
@@ -458,10 +475,11 @@ def _convert_for_window(args, work_dir: str, window: Window, state: ServerState,
     return convert_extract(args, work_dir, args.limit_rows, window, cuts_path)
 
 
-def _refuse_tables_that_already_hold_rows(args, tables: list, events: list, state: ServerState) -> None:
+def _refuse_tables_that_already_hold_rows(run: WindowedRun) -> None:
     """The duplicate guard. Locations has no event time, so a table that holds rows is refused whatever the
     window. Without --overlap, an event table is refused when it already holds rows inside the window it is
     about to receive; rows outside the window are fine."""
+    args, state = run.args, run.state
     refused = []
     rows_now = state.rows_now
     if rows_now.get(LOCATIONS) and not args.allow_nonempty:
@@ -472,27 +490,26 @@ def _refuse_tables_that_already_hold_rows(args, tables: list, events: list, stat
     if args.overlap is None:
         refused += [f"{t} ({state.rows_in_window[t]:,} rows inside the window) already holds rows in the window it "
                     "would receive; loading would duplicate them. Use --overlap skip or replace, or "
-                    "--allow-nonempty" for t in events if state.rows_in_window[t] and not args.allow_nonempty]
+                    "--allow-nonempty" for t in run.events if state.rows_in_window[t] and not args.allow_nonempty]
     if refused:
         raise DriverError("; ".join(refused) + ".")
 
 
-def _load_in_window_mode(args, settings: dict, conn, window: Window, work_dir: str, tables: list,
-                         state: ServerState, expected: dict, expected_fp: dict,
-                         delete_access: Optional[DeleteAccess]) -> list:
+def _load_in_window_mode(run: WindowedRun) -> list:
     """Per table, in load order: [replace: delete the window] then load, count check, fingerprint check.
     Returns [(table, rows loaded, seconds)]. Stops at the first failure."""
-    marker = os.path.join(work_dir, IN_PROGRESS_FILE)
+    args, state, expected = run.args, run.state, run.expected
+    marker = os.path.join(run.work_dir, IN_PROGRESS_FILE)
     results = []
-    for position, table in enumerate(tables, 1):
-        label = progress_label(position, len(tables), table)
+    for position, table in enumerate(run.tables, 1):
+        label = progress_label(position, len(run.tables), table)
         print(f"\n== {table}")
         started = time.monotonic()
         is_event_table = table != LOCATIONS
         rows_before, recovery = state.rows_now[table], None
         if is_event_table and args.overlap == OVERLAP_REPLACE:
-            delete_window(conn, delete_access.conn, table, window, delete_access.user, label)
-            rows_before = count_rows(conn, table)
+            delete_window(run.conn, run.delete_access.conn, table, run.window, run.delete_access.user, label)
+            rows_before = count_rows(run.conn, table)
             recovery = _replace_recovery(table)
         if is_event_table and args.overlap == OVERLAP_SKIP:
             recovery = _skip_recovery(table, state.skip_cuts_ms.get(table), marker)
@@ -502,26 +519,25 @@ def _load_in_window_mode(args, settings: dict, conn, window: Window, work_dir: s
             skip_marker = is_event_table and args.overlap == OVERLAP_SKIP
             if skip_marker:
                 _write_marker(marker, table, state.skip_cuts_ms.get(table))
-            load_table(settings, conn, work_dir, table, label, expected[table], rows_before,
-                       expected_fp[table], recovery)
+            load_table(run.settings, run.conn, run.work_dir, table, label, expected[table], rows_before,
+                       run.expected_fp[table], recovery)
             if skip_marker:
                 os.unlink(marker)
         results.append((table, expected[table], time.monotonic() - started))
     return results
 
 
-def _show_the_windowed_plan(args, settings: dict, window: Window, tables: list, events: list, state: ServerState,
-                            report: list, expected: dict) -> None:
+def _show_the_windowed_plan(run: WindowedRun) -> None:
     """Print the plan of the mode, then refuse what would duplicate rows. Sends and deletes nothing."""
-    converted = [entry for entry in report if entry["table"] in expected]
-    print_plan(converted, expected, state.rows_now)
-    if args.overlap == OVERLAP_SKIP:
-        print_skip_plan(window, tables, state, expected, converted)
-    elif args.overlap == OVERLAP_REPLACE:
-        print_replace_plan(settings, window, tables, state, expected)
+    converted = [entry for entry in run.report if entry["table"] in run.expected]
+    print_plan(converted, run.expected, run.state.rows_now)
+    if run.args.overlap == OVERLAP_SKIP:
+        print_skip_plan(run.window, run.tables, run.state, run.expected, converted)
+    elif run.args.overlap == OVERLAP_REPLACE:
+        print_replace_plan(run.settings, run.window, run.tables, run.state, run.expected)
     else:
-        print_window_counts(window, events, state)
-    _refuse_tables_that_already_hold_rows(args, tables, events, state)
+        print_window_counts(run.window, run.events, run.state)
+    _refuse_tables_that_already_hold_rows(run)
 
 
 def _real_run_command(args) -> str:
@@ -533,12 +549,12 @@ def _real_run_command(args) -> str:
     return shlex.join(["python3", "load_snowflake_extract.py", *given, *extra])
 
 
-def _stop_before_loading(args, settings: dict, conn, window: Window, work_dir: str, tables: list,
-                         expected_fp: dict) -> bool:
+def _stop_before_loading(run: WindowedRun) -> bool:
     """The three places a windowed run ends without loading: a dry run, a replace without --delete (the
     preview), and a missing --yes outside replace mode (an error). Returns True when the run is over."""
+    args = run.args
     if args.dry_run:
-        dry_run_checks(settings, conn, work_dir, tables, expected_fp)
+        dry_run_checks(run.settings, run.conn, run.work_dir, run.tables, run.expected_fp)
         print("\ndry run: the files parse, the preflight and the fingerprint query passed. Nothing was sent "
               "and nothing was deleted.")
         return True
@@ -561,29 +577,29 @@ def run_windowed(args, settings: dict, delete_settings: Optional[dict], conn, wi
         work_dir = trial_dir if args.dry_run else args.work_dir
         reuse = args.reuse_converted and not args.dry_run
         tables, report = choose_tables(args, reuse, work_dir)
-        events = [t for t in tables if t != LOCATIONS]
+        run = WindowedRun(args, settings, conn, window, work_dir, tables,
+                          events=[t for t in tables if t != LOCATIONS])
 
         # Skip must survey ClickHouse first (its cuts feed the converter); replace converts first so the
         # replacement exists before anything is deleted. Both surveys are read-only, so one order serves.
-        state = _survey_server(conn, args.overlap, window, tables, events)
+        run.state = _survey_server(conn, args.overlap, window, tables, run.events)
         if reuse:
-            check_report_window(report, window, args.overlap, state.skip_cuts_ms, tables, work_dir)
+            check_report_window(report, window, args.overlap, run.state.skip_cuts_ms, tables, work_dir)
         else:
-            report = _convert_for_window(args, work_dir, window, state, cuts_dir)
-        expected, expected_fp = read_conversion(report, work_dir)
+            report = _convert_for_window(args, work_dir, window, run.state, cuts_dir)
+        expected, run.expected_fp = read_conversion(report, work_dir)
         absent = [t for t in tables if t not in expected]
         if absent:
             raise DriverError(f"{absent} were selected but the conversion wrote no file for them; "
                               f"converted: {sorted(expected)}")
-        expected = {t: expected[t] for t in tables}
+        run.report = report
+        run.expected = {t: expected[t] for t in tables}
 
-        _show_the_windowed_plan(args, settings, window, tables, events, state, report, expected)
-        if _stop_before_loading(args, settings, conn, window, work_dir, tables, expected_fp):
+        _show_the_windowed_plan(run)
+        if _stop_before_loading(run):
             return None, None
-        delete_access = None
         if args.overlap == OVERLAP_REPLACE:
-            delete_access = _connect_for_delete(args, delete_settings, tables, state, expected, events)
+            run.delete_access = _connect_for_delete(run, delete_settings)
         print(f"\nloading {len(tables)} tables, one at a time")
-        results = _load_in_window_mode(args, settings, conn, window, work_dir, tables, state, expected,
-                                       expected_fp, delete_access)
+        results = _load_in_window_mode(run)
     return results, work_dir
