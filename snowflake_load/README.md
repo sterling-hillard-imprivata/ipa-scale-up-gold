@@ -92,7 +92,7 @@ python3 load_snowflake_extract.py --input-dir <export dir> --tables raw_events -
   run of its own), and there is no fingerprint. `--limit-rows` and `--checks-up-to-extract-end` do not apply to it.
 - **The check:** `raw_events` is a `ReplacingMergeTree` on (`kafka_topic`, `kafka_partition`, `kafka_offset`), so loading
   the same rows again leaves one row per message once ClickHouse has merged the parts. After the load the driver counts per
-  topic with `FINAL`: a topic that was empty must hold exactly the file's rows, and a topic that already held rows at least
+  topic with `FINAL`: a topic that was empty must hold exactly the file's distinct messages (Snowflake can repeat one), and a topic that already held rows at least
   the file's. A table that already holds rows for these topics needs `--allow-nonempty`, and a `--limit` sample directory
   (it holds `SAMPLE.txt`) needs `--allow-sample`.
 - **Not yet checked against a real server:** that ClickHouse's `JSON` column takes the `raw` text unchanged.

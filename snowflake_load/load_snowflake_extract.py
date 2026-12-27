@@ -1287,9 +1287,11 @@ class RawEventsPlan:
 
 
 def read_raw_events_file(path: str) -> tuple:
-    """(rows per topic, total rows) of the exported file. Raises DriverError if the header is wrong or a row is
-    short. Keeps only the counts."""
-    per_topic = collections.Counter()
+    """(distinct messages per topic, total rows) of the exported file. Snowflake can hold one message more than once;
+    the table keeps one row per (topic, partition, offset), so that is what gets counted. Raises DriverError if the
+    header is wrong or a row is short."""
+    offsets = collections.defaultdict(set)
+    total = 0
     name = os.path.basename(path)
     try:
         with open(path, newline="", encoding="utf-8") as f:
@@ -1300,12 +1302,13 @@ def read_raw_events_file(path: str) -> tuple:
             for number, row in enumerate(reader, start=2):
                 if len(row) != len(RAW_EVENTS_COLUMNS) or not row[0]:
                     raise DriverError(f"{name} line {number}: expected {len(RAW_EVENTS_COLUMNS)} values and a topic")
-                per_topic[row[0]] += 1
+                offsets[row[0]].add((int(row[1]) << 64) | int(row[2]))
+                total += 1
     except OSError as error:
         raise DriverError(f"cannot read {path}: {error.strerror}") from None
-    except (csv.Error, UnicodeDecodeError) as error:
+    except (csv.Error, UnicodeDecodeError, ValueError) as error:
         raise DriverError(f"{name} is not a readable CSV ({type(error).__name__})") from None
-    return dict(per_topic), sum(per_topic.values())
+    return {topic: len(keys) for topic, keys in offsets.items()}, total
 
 
 def _topic_list(topics) -> str:
@@ -1380,7 +1383,7 @@ def prepare_raw_events(args, conn) -> RawEventsPlan:
     before = raw_events_counts(conn, per_topic, database)
     print(f"\n{RAW_EVENTS_FILE}: {total:,} rows in {len(per_topic)} topic(s) -> {database}.{RAW_EVENTS}")
     for topic, rows in sorted(per_topic.items()):
-        print(f"  {topic}: {rows:,} rows in the file, {before.get(topic, 0):,} already in the table")
+        print(f"  {topic}: {rows:,} messages in the file, {before.get(topic, 0):,} already in the table")
     if any(before.get(topic) for topic in per_topic) and not args.allow_nonempty:
         raise DriverError("the table already holds rows for some of these topics. Loading again is safe (copies of "
                           "one message merge into one row) but sends every row again; rerun with --allow-nonempty "
@@ -1389,8 +1392,8 @@ def prepare_raw_events(args, conn) -> RawEventsPlan:
 
 
 def check_raw_events_loaded(plan: RawEventsPlan, after: dict) -> None:
-    """Raises DriverError unless each topic holds at least the file's rows, and exactly them when it was empty."""
-    problems = [f"{topic}: the file has {wanted:,} rows, the table held {plan.before.get(topic, 0):,} before and "
+    """Raises DriverError unless each topic holds at least the file's messages, and exactly them when it was empty."""
+    problems = [f"{topic}: the file has {wanted:,} messages, the table held {plan.before.get(topic, 0):,} before and "
                 f"holds {after.get(topic, 0):,} now"
                 for topic, wanted in sorted(plan.per_topic.items())
                 if after.get(topic, 0) < wanted or (not plan.before.get(topic) and after.get(topic, 0) != wanted)]
@@ -1429,7 +1432,8 @@ def load_raw_events(settings: dict, conn, plan: RawEventsPlan, position: int, to
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
     check_raw_events_loaded(plan, raw_events_counts(conn, plan.per_topic, plan.database))
-    print(f"{RAW_EVENTS}: every topic holds the rows of the file ({plan.total:,} rows)")
+    print(f"{RAW_EVENTS}: every topic holds the messages of the file ({sum(plan.per_topic.values()):,} messages in "
+          f"{plan.total:,} rows)")
     return time.monotonic() - started
 
 

@@ -66,6 +66,13 @@ class TestReadFile(Base):
         self.assertEqual(drv.read_raw_events_file(os.path.join(self.tmp, "landing_events.csv")),
                          ({"t-a": 2, "t-b": 1}, 3))
 
+    def test_a_repeated_message_counts_once(self):
+        self.write(HEADER + ROWS + ROWS.splitlines(True)[0])
+        self.assertEqual(drv.read_raw_events_file(os.path.join(self.tmp, "landing_events.csv")),
+                         ({"t-a": 2, "t-b": 1}, 4))
+        code, _, _ = self.run_main("--yes")
+        self.assertEqual(code, 0)
+
     def test_wrong_header_and_short_rows_are_refused(self):
         path = os.path.join(self.tmp, "landing_events.csv")
         self.write("a,b\n1,2\n")
@@ -84,7 +91,7 @@ class TestRun(Base):
     def test_dry_run_sends_nothing_but_lets_the_loader_parse_the_file(self):
         code, out, loader = self.run_main("--dry-run")
         self.assertEqual(code, 0)
-        self.assertIn("t-a: 2 rows in the file, 0 already in the table", out)
+        self.assertIn("t-a: 2 messages in the file, 0 already in the table", out)
         self.assertIn("Nothing was sent", out)
         self.assertTrue(loader.call_args.kwargs["dry_run"])
 
@@ -98,7 +105,7 @@ class TestRun(Base):
         self.assertEqual(code, 0)
         loader.assert_called_once()
         self.assertEqual(loader.call_args.args[2], "raw_events")
-        self.assertIn("every topic holds the rows of the file", out)
+        self.assertIn("every topic holds the messages of the file", out)
         self.assertIn("raw_events", out.split("final report")[1])
 
     def test_a_missing_table_column_or_no_visible_columns_is_refused(self):
@@ -117,7 +124,7 @@ class TestRun(Base):
 
     def test_a_short_topic_after_the_load_fails(self):
         code, _, _ = self.run_main("--yes", server=Server(after={"t-a": 1, "t-b": 1}))
-        self.assertIn("t-a: the file has 2 rows", code)
+        self.assertIn("t-a: the file has 2 messages", code)
 
     def test_extra_rows_fail_in_an_empty_topic_but_not_in_a_loaded_one(self):
         code, _, _ = self.run_main("--yes", server=Server(after={"t-a": 3, "t-b": 1}))

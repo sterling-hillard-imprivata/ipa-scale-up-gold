@@ -141,9 +141,8 @@ python3 load_snowflake_extract.py --input-dir $DIR --tables raw_events --raw-dat
 python3 load_snowflake_extract.py --input-dir $DIR --tables raw_events --raw-database ipa --allow-nonempty --yes
 ```
 
-**Check the count.** The loader only checks that a topic holds at least the
-file's rows when it already had rows.
-This must equal the row count the export printed:
+**Check the count.** Snowflake can hold a message more than once, and the table keeps one row per topic, partition
+and offset. So compare with the "messages in the file" figure the loader printed, not with the export's row count:
 
 ```sql
 select count() from ipa.raw_events final
@@ -212,7 +211,9 @@ where kafka_timestamp <= '2026-12-18 00:00:00' group by kafka_topic order by kaf
 
 ```bash
 snow sql -c astra_dev --role PS_ALL_TENANTS --warehouse PS_WH_QUERIES -q "
-select RECORD_METADATA:topic::string as topic, count(*) from PS_DB_DEV.LANDING.EVENTS
+select RECORD_METADATA:topic::string as topic,
+       count(distinct RECORD_METADATA:partition::int, RECORD_METADATA:offset::bigint) as messages
+from PS_DB_DEV.LANDING.EVENTS
 where to_timestamp_ntz(RECORD_METADATA:CreateTime::bigint, 3) <= '2026-12-18 00:00:00'
 group by 1 order by 1"
 
