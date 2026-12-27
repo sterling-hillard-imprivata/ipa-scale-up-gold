@@ -97,6 +97,8 @@ Then, in the shell that will load:
 export CH_HOST=<ClickHouse host>
 export CH_USER=ps_raw_backfill_loader
 export CH_PASSWORD_FILE=/data/data-tmp/snowflake/.ch_pw_raw
+export TMPDIR=/data/data-tmp/snowflake/tmp    # the loader writes compressed copies here, not to /tmp
+mkdir -p "$TMPDIR"
 (umask 077; read -rs "pw?Password: "; printf '%s\n' "$pw" > "$CH_PASSWORD_FILE")    # zsh
 curl -sS -m 10 https://$CH_HOST:8443/ping                                          # expect "Ok."
 ```
