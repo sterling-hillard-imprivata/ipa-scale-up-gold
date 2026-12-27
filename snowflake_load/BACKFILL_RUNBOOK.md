@@ -307,14 +307,78 @@ differences in `configuration_audit_events` up to 2026-11-09 and zero after.
 Decide first whether those rows matter:
 read `00041_create_ps_configuration_settings_silver.sql` in `ch-schema-manager`
 to see which rows the Silver view uses.
-If they do, a load would be (untested sketch; check the converter's
-`--all-config` and the driver's `--tables` before running):
-run `filter_extracts_by_ids.py` again into a new directory (the 54,673 rows
-already loaded are then excluded), then convert and load only
-`configuration_audit_events` with `--all-config`, `--allow-nonempty` and
-`--checks-up-to-extract-end`.
-Do not reconvert the old filtered file:
-it contains the rows already loaded.
+Row counts in the dev extract by `NAME` (counts from the unfiltered file; the
+filtered file, made before the load, held 434,248 rows):
+`FHIR` 108,815, `DATA_IMPORT` 82,843, `HL7_OUTBOUND` 66,347, `role-groups`
+63,318, `custom-settings` 54,673, `OIDC_CLIENT` 47,558, `location-settings`
+5,651, `Settings` 3,828, empty 1,214, `camera-settings` 1 (filtered file); the
+full extract has 464,291 rows, 59,978 of them `custom-settings`.
+The 379,575 rows the converter skipped are everything except `custom-settings`
+in the filtered file.
+
+If they matter, follow 2a below.
+
+### 2a. Load only the missing configuration rows (dev)
+
+Adds the 379,575 `configuration_audit` rows the first load skipped, and nothing
+else.
+Not run yet; the filter needs ClickHouse access.
+Skip this if the dev tables are being deleted and reimported with
+`--all-config`.
+
+Needs the loader user and IP allowlist from step 1 (step 8 dropped them), with
+its password in `$CH_PASSWORD_FILE`.
+Keep `snowflake_tables_dev` until this is done.
+
+```bash
+# environment (dev)
+SNOWFLAKE_DIR=/data/data-tmp/snowflake
+export CH_HOST=pcyzq7jfvs.us-east-2.aws.clickhouse.cloud
+export CH_USER=ps_sf_backfill_loader
+export CH_PASSWORD_FILE=$SNOWFLAKE_DIR/.ch_pw_dev
+export TMPDIR=$SNOWFLAKE_DIR/tmp
+EXTRACT_DIR=$SNOWFLAKE_DIR/snowflake_tables_dev
+CONFIG_FILTERED_DIR=$SNOWFLAKE_DIR/filtered_config_dev   # must not exist or be empty
+CONFIG_WORK_DIR=$SNOWFLAKE_DIR/work_config_dev
+mkdir -p $TMPDIR
+cd ~/dev/_archive/ipa-scale-up-gold/snowflake_load
+
+# a. connectivity, expect "Ok."
+curl -sS -m 10 https://$CH_HOST:8443/ping
+
+# b. keep only the configuration rows ClickHouse lacks.
+#    Expect "to load" for configuration_audit.csv of about 379,575. Much higher: the filter is
+#    not finding the loaded rows, stop. Much lower: someone already loaded them, stop.
+python3 filter_extracts_by_ids.py --input-dir $EXTRACT_DIR --output-dir $CONFIG_FILTERED_DIR \
+  --only-table configuration_audit_events
+
+# c. trial dry run: preflight, schema check, 1,000 rows. Sends nothing.
+#    --tables does not narrow the conversion, which wants every extract file; --exclude leaves the others out.
+python3 load_snowflake_extract.py --input-dir $CONFIG_FILTERED_DIR --tables configuration_audit_events \
+  --exclude patient_audit_events activity_events data_import_events face_biometric_events \
+  hl7_outbound_events photo_events locations \
+  --all-config --allow-nonempty --dry-run --limit-rows 1000
+
+# d. convert and print the plan, then stop ("rerun with --yes" is expected).
+#    Rows to load should equal the "to load" figure from b.
+python3 load_snowflake_extract.py --input-dir $CONFIG_FILTERED_DIR --tables configuration_audit_events \
+  --exclude patient_audit_events activity_events data_import_events face_biometric_events \
+  hl7_outbound_events photo_events locations \
+  --all-config --allow-nonempty --work-dir $CONFIG_WORK_DIR --jobs 4
+
+# e. load. Run once: --allow-nonempty would load the rows twice on a rerun. On a failed check, do not rerun.
+python3 load_snowflake_extract.py --work-dir $CONFIG_WORK_DIR --reuse-converted --tables configuration_audit_events \
+  --all-config --allow-nonempty --checks-up-to-extract-end --yes
+
+# f. verify: the configuration_audit_events rows of the gap report should now show GAP 0
+python3 overlap_report.py --input-dir $EXTRACT_DIR --daily
+
+# g. clean up: delete the patient data, then ask an admin to drop the loader user and the IP entry (step 8)
+rm -rf $CONFIG_WORK_DIR $CONFIG_FILTERED_DIR
+```
+
+Do not reconvert the old `filtered_dev` file:
+it contains the 54,673 rows already loaded.
 
 ### 3. Small items
 

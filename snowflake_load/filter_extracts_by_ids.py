@@ -132,8 +132,10 @@ def run(args):
     entries = [
         e
         for e in json.loads(Path(args.mapping).read_text(encoding="utf-8"))["entries"]
-        if e.get("default")
+        if e.get("default") and (not args.only_table or e["bronze_table"] in args.only_table)
     ]
+    if not entries:
+        raise ReportError(f"--only-table {args.only_table} matches no table in the mapping")
     for e in entries:
         for field in ("bronze_table", "variant"):
             if not re.fullmatch(r"\w+", e[field]):
@@ -241,6 +243,12 @@ def main(argv=None):
         type=float,
         default=0.99,
         help="smallest share of ClickHouse's rows (per file's variant) that must be found among the extract's ids",
+    )
+    p.add_argument(
+        "--only-table",
+        nargs="+",
+        metavar="TABLE",
+        help="filter only the extracts of these Bronze tables (for example configuration_audit_events)",
     )
     p.add_argument("--self-test", action="store_true")
     args = p.parse_args(argv)

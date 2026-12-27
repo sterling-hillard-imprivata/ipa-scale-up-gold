@@ -35,7 +35,8 @@ import urllib.parse
 import urllib.request
 from typing import NamedTuple
 
-# A single CSV field can hold a whole event (raw_events.raw); the csv module stops at 128 KB by default.
+# The csv module rejects any field over 131,072 characters. Converted Snowflake extracts and raw_events.raw hold
+# JSON values longer than that (the converter raises the same limit), so the loader must read them back.
 csv.field_size_limit(1 << 30)
 
 # Tables that live outside the --database (kept in step with TABLE_DATABASES in table_generators.py;
