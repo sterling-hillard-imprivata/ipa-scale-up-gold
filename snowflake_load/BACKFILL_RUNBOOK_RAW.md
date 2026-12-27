@@ -54,32 +54,32 @@ topic, so that the backfill and the connector overlap.
 For dev, the live rows start on 2026-12-17, so the cutoff is `2026-12-18
 00:00:00` (UTC).
 
-## 4. Confirm both sides read the same Kafka cluster (once, before any load)
+## 4. Confirm both sides hold the same messages (once, before any load)
 
-Rows are deduplicated on topic, partition and offset.
-If the offsets came from different clusters, backfilled rows would replace
-different live messages.
-Run both; every partition's count, lowest and highest offset must match.
+Rows are deduplicated on topic, partition and offset. If the offsets came from different Kafka clusters, backfilled rows
+would replace different live messages. This also shows whether the connector missed anything after the cutoff, which
+the backfill would not fill. Run both over the same closed window: every topic and partition should have the same count,
+lowest and highest offset.
 
 ```sql
 -- ClickHouse
-select kafka_partition, count(), min(kafka_offset), max(kafka_offset)
+select kafka_topic, kafka_partition, count(), min(kafka_offset), max(kafka_offset)
 from ipa.raw_events final
-where kafka_topic = 'astra-pa-data-import-events'
-  and kafka_timestamp >= '2026-12-20 00:00:00' and kafka_timestamp < '2026-12-21 00:00:00'
-group by kafka_partition order by kafka_partition;
+where kafka_timestamp >= '2026-12-18 00:00:00' and kafka_timestamp < '2026-12-27 00:00:00'
+group by kafka_topic, kafka_partition order by kafka_topic, kafka_partition;
 ```
 
 ```bash
 snow sql -c astra_dev --role PS_ALL_TENANTS --warehouse PS_WH_QUERIES -q "
-select RECORD_METADATA:partition::int as p, count(*), min(RECORD_METADATA:offset::bigint),
-       max(RECORD_METADATA:offset::bigint)
+select RECORD_METADATA:topic::string as topic, RECORD_METADATA:partition::int as p, count(*),
+       min(RECORD_METADATA:offset::bigint), max(RECORD_METADATA:offset::bigint)
 from PS_DB_DEV.LANDING.EVENTS
-where RECORD_METADATA:topic::string = 'astra-pa-data-import-events'
-  and to_timestamp_ntz(RECORD_METADATA:CreateTime::bigint, 3) >= '2026-12-20'
-  and to_timestamp_ntz(RECORD_METADATA:CreateTime::bigint, 3) <  '2026-12-21'
-group by 1 order by 1"
+where to_timestamp_ntz(RECORD_METADATA:CreateTime::bigint, 3) >= '2026-12-18'
+  and to_timestamp_ntz(RECORD_METADATA:CreateTime::bigint, 3) <  '2026-12-27'
+group by 1, 2 order by 1, 2"
 ```
+
+Snowflake also lists the topics the connector does not load; ignore those.
 
 ## 5. ClickHouse loader user (once)
 
@@ -165,21 +165,21 @@ copies of one message merge into one row.
 
 ## 7. Patient audit, in date ranges
 
-Adjust the boundaries to the monthly counts from step 2.
-Use one range's end as the next one's start; the row on a shared boundary is
-deduplicated.
+The ranges follow the monthly counts of 2026-12-27. Use one range's end as the next one's start; a row on a shared
+boundary is deduplicated.
 
-| Range | `--from` | `--until` |
-| --- | --- | --- |
-| a | (none) | `2025-01-01 00:00:00` |
-| b | `2025-01-01 00:00:00` | `2025-07-01 00:00:00` |
-| c | `2025-07-01 00:00:00` | `2026-01-01 00:00:00` |
-| d | `2026-01-01 00:00:00` | `2026-07-01 00:00:00` |
-| e | `2026-07-01 00:00:00` | `2026-12-18 00:00:00` |
+| Range | `--from` | `--until` | Rows, about |
+|---|---|---|---|
+| a | (none) | `2026-01-01 00:00:00` | 2.4 million |
+| b | `2026-01-01 00:00:00` | `2026-04-01 00:00:00` | 4.5 million |
+| c | `2026-04-01 00:00:00` | `2026-06-01 00:00:00` | 5.3 million |
+| d | `2026-06-01 00:00:00` | `2026-08-01 00:00:00` | 4.8 million |
+| e | `2026-08-01 00:00:00` | `2026-10-01 00:00:00` | 3.9 million |
+| f | `2026-10-01 00:00:00` | `2026-12-18 00:00:00` | 6 million |
 
 ```bash
 TOPIC=astra-ps-patient-audit-events-v2
-FROM='2025-01-01 00:00:00'; UNTIL='2025-07-01 00:00:00'; RANGE=b
+FROM='2026-01-01 00:00:00'; UNTIL='2026-04-01 00:00:00'; RANGE=b
 DIR=/data/data-tmp/snowflake/landing_dev/$TOPIC-$RANGE
 
 python3 export_snowflake_extracts.py --connection astra_dev --database PS_DB_DEV \
@@ -190,7 +190,7 @@ python3 load_snowflake_extract.py --input-dir $DIR --tables raw_events --raw-dat
 ```sql
 select count() from ipa.raw_events final
 where kafka_topic = 'astra-ps-patient-audit-events-v2'
-  and kafka_timestamp >= '2025-01-01 00:00:00' and kafka_timestamp <= '2025-07-01 00:00:00';
+  and kafka_timestamp >= '2026-01-01 00:00:00' and kafka_timestamp <= '2026-04-01 00:00:00';
 ```
 
 `snow` may hold a whole result in memory (not measured).
