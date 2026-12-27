@@ -82,6 +82,8 @@ python3 load_snowflake_extract.py --input-dir <export dir> --exclude landing_eve
 python3 load_snowflake_extract.py --input-dir <export dir> --tables raw_events --yes         # raw_events only
 ```
 
+- **One topic or date range at a time:** `python3 export_snowflake_extracts.py ... --table landing_events --topics <topic> --from '<from>' --until '<until>'`; give each run its own `--output-dir`.
+- **Another database:** `--raw-database ipa` loads `ipa.raw_events`. Step by step: `BACKFILL_RUNBOOK_RAW.md`.
 - **When it is loaded:** by default (no `--tables`) when the file is there. A run with `--tables` naming other tables, a
   `--overlap`/`--from`/`--until` run, and a `--limit` sample directory leave it out and print a line saying so.
 - **When it is checked:** the file (header, rows per topic) and the server's table (columns, rows already there per topic)

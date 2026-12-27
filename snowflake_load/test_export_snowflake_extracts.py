@@ -194,6 +194,20 @@ class TestTableList(Base):
         self.assertIn(" and RECORD_METADATA:CreateTime::bigint <= 1794906000000", query)   # --until, as Kafka time
         self.assertNotIn("OCCURRED_AT", query)
 
+    def test_landing_events_takes_topics_and_a_start_time(self):
+        code, _, _ = self.run_main("--table", "landing_events", "--topics", "t-a", "--from", "2026-11-01 00:00:00")
+        self.assertEqual(code, 0)
+        for call in self.export_calls():
+            self.assertIn("RECORD_METADATA:topic::string in ('t-a') and "
+                          "RECORD_METADATA:CreateTime::bigint >= 1793491200000", call[-1])
+
+    def test_topics_and_from_are_refused_for_other_tables_and_unsafe_names(self):
+        for argv in (["--topics", "t-a"], ["--from", "2026-11-01 00:00:00"],
+                     ["--table", "landing_events", "--topics", "a'b"]):
+            code, _, _ = self.run_main(*argv)
+            self.assertNotEqual(code, 0, argv)
+        self.assertEqual(self.export_calls(), [])
+
     def test_landing_events_can_be_excluded_and_is_not_in_the_converter_command(self):
         m = mapping()
         names = {j.name for j in exp.build_jobs(m, ["landing_events"], False)}

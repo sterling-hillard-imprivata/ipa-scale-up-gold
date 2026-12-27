@@ -113,35 +113,41 @@ def _jobs_for_tables(mapping, tables):
 
 def validate_identifier(label, value, pattern=IDENTIFIER):
     if not pattern.fullmatch(value):
-        allowed = "letters, digits, '_' and '-'" if pattern is CONNECTION else "letters, digits and '_'"
+        allowed = {CONNECTION: "letters, digits, '_' and '-'", TOPIC: "letters, digits, '.', '_' and '-'"}.get(
+            pattern, "letters, digits and '_'")
         raise ValueError(f"{label} may contain only {allowed}")
     return value
 
 
-def validate_until(value):
+def validate_until(value, label="--until"):
     if not UNTIL.fullmatch(value):
-        raise ValueError("--until must look like 'YYYY-MM-DD HH:MM:SS' (UTC)")
+        raise ValueError(f"{label} must look like 'YYYY-MM-DD HH:MM:SS' (UTC)")
     try:
         datetime.datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
     except ValueError:
-        raise ValueError("--until is not a real date and time") from None
+        raise ValueError(f"{label} is not a real date and time") from None
     return value
 
 
 TOPIC = re.compile(r"[A-Za-z0-9._-]+")
 
 
-def where_clause(job, until):
+def epoch_ms(value):
+    return int(datetime.datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+               .replace(tzinfo=datetime.timezone.utc).timestamp() * 1000)
+
+
+def where_clause(job, until, since=None):
     if job.kind == "landing":
         topics = job.entry["topics"]
         if not topics or not all(TOPIC.fullmatch(t) for t in topics):
             raise ExportError(f"{job.name}: the topic list in the mapping is empty or has an unsafe name")
         topic_list = ", ".join(f"'{t}'" for t in topics)
         conditions = [f"{job.entry['topic_expression']} in ({topic_list})"]
+        if since:
+            conditions.append(f"{job.entry['created_at_ms']} >= {epoch_ms(since)}")
         if until:
-            until_ms = int(datetime.datetime.strptime(until, "%Y-%m-%d %H:%M:%S")
-                           .replace(tzinfo=datetime.timezone.utc).timestamp() * 1000)
-            conditions.append(f"{job.entry['created_at_ms']} <= {until_ms}")
+            conditions.append(f"{job.entry['created_at_ms']} <= {epoch_ms(until)}")
         return " where " + " and ".join(conditions)
     return f" where OCCURRED_AT <= '{until}'" if until and job.has_occurred_at else ""
 
@@ -164,15 +170,15 @@ def snow_command(args, query, fmt="csv"):
 
 def export_query(args, job):
     limit = f" limit {args.limit}" if args.limit else ""
-    return f"select {select_list(job)} from {table_ref(args, job)}{where_clause(job, args.until)}{limit}"
+    return f"select {select_list(job)} from {table_ref(args, job)}{where_clause(job, args.until, args.since)}{limit}"
 
 
 def count_query(args, job):
     """The row count the export should produce; with --limit, the rows the capped select returns."""
     if args.limit:
-        inner = f"select 1 from {table_ref(args, job)}{where_clause(job, args.until)} limit {args.limit}"
+        inner = f"select 1 from {table_ref(args, job)}{where_clause(job, args.until, args.since)} limit {args.limit}"
         return f"select count(*) from ({inner})"
-    return f"select count(*) from {table_ref(args, job)}{where_clause(job, args.until)}"
+    return f"select count(*) from {table_ref(args, job)}{where_clause(job, args.until, args.since)}"
 
 
 def safe_stderr_line(text):
@@ -336,6 +342,10 @@ def _build_parser():
     ap.add_argument("--until", default=None, metavar="'YYYY-MM-DD HH:MM:SS'",
                     help="UTC; export only events with OCCURRED_AT <= this, so every event table is cut at the same "
                          "moment (not applied to locations, which has no OCCURRED_AT)")
+    ap.add_argument("--from", dest="since", default=None, metavar="'YYYY-MM-DD HH:MM:SS'",
+                    help="UTC; landing events created at or after this; only with --table landing_events")
+    ap.add_argument("--topics", nargs="+", default=None, metavar="TOPIC",
+                    help="Kafka topics to export instead of the mapping's list; only with --table landing_events")
     ap.add_argument("--format", choices=["csv", "json"], default="csv",
                     help="file format (default: csv). The converter reads CSV only, so a json export prints no "
                          "converter command")
@@ -366,8 +376,16 @@ def main(argv=None):
         validate_identifier("--warehouse", args.warehouse)
         if args.until is not None:
             validate_until(args.until)
+        if args.since is not None:
+            validate_until(args.since, "--from")
+        for topic in args.topics or []:
+            validate_identifier("--topics", topic, TOPIC)
     except ValueError as e:
         ap.error(str(e))
+    if (args.since or args.topics) and args.table != ["landing_events"]:
+        ap.error("--from and --topics apply to the landing events only; use them with --table landing_events")
+    if args.since and args.until and args.since > args.until:
+        ap.error("--from is later than --until")
     if args.limit is not None and args.limit < 1:
         ap.error("--limit must be a positive number of rows")
     if args.table and args.exclude:
@@ -396,6 +414,8 @@ def main(argv=None):
     args.output_dir = os.path.abspath(args.output_dir)
     for job in jobs:
         job.extension = args.format
+        if args.topics:
+            job.entry = {**job.entry, "topics": args.topics}
     if args.limit:
         with open(os.path.join(args.output_dir, SAMPLE_MARKER), "w", encoding="utf-8") as marker:
             marker.write(f"Sample: at most {args.limit} rows per table. Not an extract; do not convert or load.\n")

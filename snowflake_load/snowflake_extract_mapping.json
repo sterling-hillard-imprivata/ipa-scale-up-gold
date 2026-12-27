@@ -243,6 +243,7 @@
    "astra-ps-configuration-audit-events",
    "astra-pa-data-import-events",
    "astra-ps-outbound-events",
+   "astra-ps-photo-events-v2",
    "id-proofing-events-v2",
    "id-proofing-events"
   ],

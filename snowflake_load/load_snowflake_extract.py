@@ -889,7 +889,8 @@ def _refuse_unfinished_skip_load(args) -> None:
 def _run_loader(settings: dict, work_dir: str, table: str, dry_run: bool) -> subprocess.CompletedProcess:
     """Run common/load_clickhouse.py for one table of `work_dir`, capturing its output."""
     command = [sys.executable, os.path.join(COMMON, "load_clickhouse.py"), "--host", settings["host"],
-               "--port", str(settings["port"]), "--user", settings["user"], "--database", DATABASE,
+               "--port", str(settings["port"]), "--user", settings["user"],
+               "--database", settings["raw_database"] if table == RAW_EVENTS else DATABASE,
                "--input-dir", work_dir, "--tables", table]
     if not settings["secure"]:
         command.append("--no-secure")
@@ -1282,6 +1283,7 @@ class RawEventsPlan:
     per_topic: dict
     total: int
     before: dict
+    database: str
 
 
 def read_raw_events_file(path: str) -> tuple:
@@ -1312,9 +1314,9 @@ def _topic_list(topics) -> str:
     return ", ".join(f"'{topic}'" for topic in topics)
 
 
-def raw_events_counts(conn, topics) -> dict:
+def raw_events_counts(conn, topics, database) -> dict:
     """Rows per topic in raw_events (FINAL: copies of one offset count once), for the given topics."""
-    text = _query(conn, f"SELECT kafka_topic, count() FROM {DATABASE}.{RAW_EVENTS} FINAL "
+    text = _query(conn, f"SELECT kafka_topic, count() FROM {database}.{RAW_EVENTS} FINAL "
                         f"WHERE kafka_topic IN ({_topic_list(topics)}) GROUP BY kafka_topic FORMAT TSV")
     counts = {}
     for line in text.splitlines():
@@ -1323,16 +1325,16 @@ def raw_events_counts(conn, topics) -> dict:
     return counts
 
 
-def check_raw_events_table(conn) -> None:
+def check_raw_events_table(conn, database) -> None:
     """Raises DriverError unless the server's raw_events has the columns the export loads."""
-    names = set(_query(conn, f"SELECT name FROM system.columns WHERE database = '{DATABASE}' "
+    names = set(_query(conn, f"SELECT name FROM system.columns WHERE database = '{database}' "
                              f"AND table = '{RAW_EVENTS}' FORMAT TSV").split())
     if not names:
-        raise DriverError(f"{DATABASE}.{RAW_EVENTS} has no columns visible to this user: the table does not exist, "
+        raise DriverError(f"{database}.{RAW_EVENTS} has no columns visible to this user: the table does not exist, "
                           "or the user lacks SHOW COLUMNS (or SELECT) on it")
     missing = sorted(RAW_EVENTS_TABLE_COLUMNS - names)
     if missing:
-        raise DriverError(f"{DATABASE}.{RAW_EVENTS} lacks the column(s) {missing}")
+        raise DriverError(f"{database}.{RAW_EVENTS} lacks the column(s) {missing}")
 
 
 RAW_EVENTS_NAMES = (RAW_EVENTS, "landing_events")       # --exclude takes either
@@ -1373,16 +1375,17 @@ def prepare_raw_events(args, conn) -> RawEventsPlan:
     per_topic, total = read_raw_events_file(path)
     if not total:
         raise DriverError(f"{RAW_EVENTS_FILE} has no rows")
-    check_raw_events_table(conn)
-    before = raw_events_counts(conn, per_topic)
-    print(f"\n{RAW_EVENTS_FILE}: {total:,} rows in {len(per_topic)} topic(s) -> {DATABASE}.{RAW_EVENTS}")
+    database = args.raw_database
+    check_raw_events_table(conn, database)
+    before = raw_events_counts(conn, per_topic, database)
+    print(f"\n{RAW_EVENTS_FILE}: {total:,} rows in {len(per_topic)} topic(s) -> {database}.{RAW_EVENTS}")
     for topic, rows in sorted(per_topic.items()):
         print(f"  {topic}: {rows:,} rows in the file, {before.get(topic, 0):,} already in the table")
     if any(before.get(topic) for topic in per_topic) and not args.allow_nonempty:
         raise DriverError("the table already holds rows for some of these topics. Loading again is safe (copies of "
                           "one message merge into one row) but sends every row again; rerun with --allow-nonempty "
                           "if that is intended")
-    return RawEventsPlan(path, per_topic, total, before)
+    return RawEventsPlan(path, per_topic, total, before, database)
 
 
 def check_raw_events_loaded(plan: RawEventsPlan, after: dict) -> None:
@@ -1425,7 +1428,7 @@ def load_raw_events(settings: dict, conn, plan: RawEventsPlan, position: int, to
                       "--allow-nonempty.")
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
-    check_raw_events_loaded(plan, raw_events_counts(conn, plan.per_topic))
+    check_raw_events_loaded(plan, raw_events_counts(conn, plan.per_topic, plan.database))
     print(f"{RAW_EVENTS}: every topic holds the rows of the file ({plan.total:,} rows)")
     return time.monotonic() - started
 
@@ -1449,6 +1452,9 @@ def run(args, env: dict) -> None:
     """Everything after the arguments are parsed. Raises DriverError."""
     window = check_options(args)
     settings = _connection_settings(env, args)
+    if not re.fullmatch(r"\w+", args.raw_database):
+        raise DriverError("--raw-database may contain only letters, digits and '_'")
+    settings["raw_database"] = args.raw_database
     delete_settings = _delete_settings(env, settings) if args.delete else None
     named_raw = RAW_EVENTS in (args.tables or [])
     wants_raw = choose_raw_events(args, window)
@@ -1505,6 +1511,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--tables", nargs="*", default=None, metavar="TABLE",
                     help="load only these Bronze tables (to resume after an admin has truncated a failed one); "
                          f"{RAW_EVENTS} loads the exported {RAW_EVENTS_FILE} (see the README)")
+    ap.add_argument("--raw-database", default=DATABASE, metavar="NAME",
+                    help=f"database of the {RAW_EVENTS} table (default: {DATABASE}); the Bronze tables stay in {DATABASE}")
     ap.add_argument("--yes", action="store_true", help="required for any insert: this sends real patient data")
     ap.add_argument("--dry-run", action="store_true",
                     help="preflight, a trial conversion and a parse of the converted files; sends nothing")

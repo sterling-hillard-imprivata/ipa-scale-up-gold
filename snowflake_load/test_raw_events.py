@@ -195,6 +195,29 @@ class TestRun(Base):
         self.assertIn("--input-dir is required", str(caught.exception.code))
 
 
+class TestRawDatabase(Base):
+    def test_raw_database_is_queried_and_passed_to_the_loader(self):
+        server, queries = Server(), []
+        answer = server.query
+        server.query = lambda sql, database=None: queries.append(sql) or answer(sql)
+        code, out, loader = self.run_main("--yes", "--raw-database", "ipa", server=server)
+        self.assertEqual(code, 0)
+        self.assertIn("-> ipa.raw_events", out)
+        self.assertTrue(any("FROM ipa.raw_events FINAL" in q for q in queries))
+        self.assertTrue(any("database = 'ipa'" in q for q in queries))
+        settings = loader.call_args.args[0]
+        with mock.patch.object(drv.subprocess, "run") as run:
+            drv._run_loader(settings, self.tmp, "raw_events", dry_run=True)
+            drv._run_loader(settings, self.tmp, "locations", dry_run=True)
+        databases = [c.args[0][c.args[0].index("--database") + 1] for c in run.call_args_list]
+        self.assertEqual(databases, ["ipa", "patient_secure"])
+
+    def test_an_unsafe_database_name_is_refused(self):
+        code, _, loader = self.run_main("--yes", "--raw-database", "ipa; drop")
+        self.assertIn("--raw-database", code)
+        loader.assert_not_called()
+
+
 class TestLoadedByDefault(Base):
     """A run without --tables loads raw_events when landing_events.csv is in --input-dir."""
     def plain(self, *argv, remove_file=False, tables=None, **kw):
