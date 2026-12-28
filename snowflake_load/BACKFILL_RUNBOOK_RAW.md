@@ -198,7 +198,39 @@ where kafka_topic = 'astra-ps-patient-audit-events-v2'
 On a large range, run the export under `/usr/bin/time -v` and read "Maximum
 resident set size"; use narrower ranges if it is close to the machine's memory.
 
-## 8. Final check and clean up
+## 8. Remove duplicate copies (optional)
+
+`select ... final` is already correct, and background merges remove copies over time, with no guaranteed schedule. To
+remove them now, run these as an admin (`optimize` needs a privilege the loader user does not have).
+
+Count the extra copies (no `final`, which would hide them):
+
+```sql
+select kafka_topic, count() as row_count, uniqExact(kafka_partition, kafka_offset) as unique_keys,
+       row_count - unique_keys as duplicates
+from ipa.raw_events
+group by kafka_topic with totals order by kafka_topic;
+```
+
+Generate one statement for each affected partition:
+
+```sql
+select concat('optimize table ipa.raw_events partition (', toString(toYYYYMM(kafka_timestamp)),
+              ', \'', kafka_topic, '\') final settings alter_sync = 2;') as statement,
+       count() - uniqExact(kafka_partition, kafka_offset) as duplicates
+from ipa.raw_events
+group by toYYYYMM(kafka_timestamp), kafka_topic
+having duplicates > 0
+order by duplicates desc;
+```
+
+Run the generated statements one at a time. Each rewrites its whole partition and keeps the copy with the latest
+`ingest_ts`. `alter_sync = 2` waits for all replicas.
+
+Count again. If copies still show just after the statements, a replica may be behind: run the count again, or add
+`settings select_sequential_consistency = 1` to it.
+
+## 9. Final check and clean up
 
 Run the queries of steps 2 and 3 again.
 For each topic loaded, ClickHouse up to the cutoff must match Snowflake up to
